@@ -11,6 +11,40 @@
 Hardhat создаёт временную сеть demo с chainId 31337. Для сохранения отчёта в
 PowerShell выполните `npm.cmd test | Tee-Object -FilePath demo.log`.
 
+### Запуск в GitHub Codespaces
+
+1. Войдите в GitHub и [откройте репозиторий в Codespaces](https://codespaces.new/khronic79/smatr-acc-test).
+2. Выберите ветку `main`, нажмите **Create codespace** и дождитесь открытия редактора.
+   Если окружение уже создано, откройте его на [странице Codespaces](https://github.com/codespaces).
+3. Откройте **Terminal → New Terminal**. В корне репозитория выполните команды
+
+   ```bash
+   nvm install 24
+   nvm use 24
+   npm ci --include=optional
+   npm test
+   ```
+
+Hardhat запустит временную сеть внутри Codespace. Отдельный узел, кошелёк
+и ключи не нужны. Во втором сценарии ожидается откат со статусом `0`.
+Успешный прогон заканчивается строкой `✓ Оба сценария проверены`.
+
+### Ошибка HHE27 в Codespaces
+
+Если Hardhat сообщает `Missing platform package: @nomicfoundation/edr-linux-x64-gnu`,
+сначала выполните команды из шага 3 выше, если ещё не запускали их в этом
+терминале. Они включают Node.js 24 и переустанавливают зависимости вместе
+с платформенными пакетами. Удалять `package-lock.json` не нужно.
+
+Если ошибка осталась, установите недостающий пакет для Linux x64 вручную.
+Команда берёт версию EDR из файла фиксации зависимостей проекта.
+
+```bash
+EDR_VERSION=$(node -p "require('./package-lock.json').packages['node_modules/@nomicfoundation/edr'].version")
+npm install --no-save "@nomicfoundation/edr-linux-x64-gnu@$EDR_VERSION"
+npm test
+```
+
 ## Сравнение двух сценариев
 
 В [скрипте](scripts/demo.ts) владелец подписывает две операции `PackedUserOperation`
@@ -78,4 +112,4 @@ EntryPoint и прокси не разворачиваются. executeDemo пр
 Вызов токена выполняет Exec.call. Поля газа операции нулевые, газ оплачивает
 ретранслятор. Эти подписи не предназначены для реального EntryPoint.
 Используйте только тестовые ключи. Полные подписанные байты видны в консоли.
-# smatr-acc-test
+
