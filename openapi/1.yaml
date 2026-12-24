@@ -14,6 +14,8 @@ info:
 
     - **Данные из индекса.** Значения читаются из предрасчитанного индекса, а не
       из live-запросов к ноде; голова индексера может отставать от сети.
+      Исключение — начальный баланс ETH на стартовом блоке (см. ниже): он может
+      быть один раз запрошен у архивной ноды и дальше хранится в индексе.
 
     - **Курсорная пагинация.** `next_cursor` — непрозрачный курсор: клиент
       передаёт его без изменений; отсутствие поля означает последнюю страницу.
@@ -41,7 +43,7 @@ info:
       `GET /eth/{netType}/indexer/state` отдают текущую голову индексации и самый свежий
       финализированный блок, не привязываясь к адресу или активу. Это
       позволяет узнать актуальную высоту и выбрать корректный срез данных —
-      например, `blockHash` для `POST /eth/{netType}/balances/at/{blockHash}`.
+      например, высоту блока для `POST /eth/{netType}/balances/at`.
 
     - **Балансы — обязательный фильтр по активам.** Роуты балансов ETH и TRON
       требуют параметр `asset` (повторяемый), иначе `400 MISSING_ASSET`:
@@ -60,20 +62,40 @@ info:
       при реорганизации.
 
       У батч-ручки балансов Ethereum
-      (`POST /eth/{netType}/balances/at/{blockHash}`) вместо этого параметра
-      блок задаётся хешем в пути: срез считается на блоке не выше высоты этого
-      блока, а признак финализированности отражается в `block.isFinalized`.
+      (`POST /eth/{netType}/balances/at`) вместо этого параметра срез задаётся
+      полями тела запроса: `blockNumber` или `block_timestamp` (взаимоисключающе),
+      а признак финализированности отражается в `block.isFinalized`.
+
+      Есть и ручки балансов **на указанном блоке** — они не принимают
+      `isFinalized`, а срез задаёт клиент: блоком-высотой (`blockNumber`) или
+      временем блока (`block_timestamp`, транслируется в ближайший блок сверху
+      по времени блока); одновременно оба параметра указать нельзя. Это
+      `GET /btc/{netType}/addresses/{address}/balance/at`,
+      `GET /eth/{netType}/addresses/{address}/balances/at` и
+      `GET /tron/{netType}/addresses/{address}/balances/at`.
 
       Как именно параметр `isFinalized` влияет на результат, описано в каждом
       роуте балансов отдельно.
 
-    - **История Ethereum — только события ERC-20.** Роуты `/eth/{netType}/addresses/…`
-      и `/eth/{netType}/transactions/…` отдают события токенов ERC-20: `token_transfer`,
-      `deposit`, `withdrawal`. Изменения баланса нативной монеты
-      (переводы, комиссии, внутренние переводы, награды, сжигание) не
-      индексируются и в историю не попадают, поэтому `token` и `log_index` у
-      каждого события заполнены. Баланс ETH при этом доступен отдельно — в
-      роутах балансов; восстановить его по истории нельзя.
+    - **История Ethereum — события ERC-20 и все изменения баланса ETH.** Роуты
+      `/eth/{netType}/addresses/…` и `/eth/{netType}/transactions/…` отдают события
+      токенов ERC-20 (`token_transfer`, `deposit`, `withdrawal`) и изменения
+      баланса нативной монеты: переводы, внутренние переводы, комиссии, награды,
+      выводы стейка валидаторов и системные изменения. Нативные события идут в
+      общем массиве с токеновыми: у них `token: null` и `log_index: null`, поле
+      `direction` показывает влияние на баланс. Список типов полный, поэтому
+      баланс ETH равен балансу на стартовом блоке плюс события после него.
+
+    - **Ethereum — стартовый блок индексации.** Токены ERC-20 индексируются с
+      блока деплоя контракта. У ETH такого блока нет, поэтому его индексация
+      начинается со стартового блока — параметра конфигурации, своего для
+      каждой сети. Баланс ETH на стартовом блоке берётся как начальный,
+      изменения и события ETH индексируются со следующего блока. Стартовый блок
+      всегда финализирован, его номер отдаёт `GET /eth/{netType}/indexer/state` в
+      поле `nativeStartBlock`.
+
+    - **Финализация Ethereum — по данным ноды.** Финализированным считается блок
+      не выше блока с тегом `finalized` ноды, а не «голова минус N блоков».
 
     - **История TRON — все изменения баланса.** Роуты
       `/tron/{netType}/addresses/…` и `/tron/{netType}/transactions/…` отдают не только события
@@ -159,6 +181,17 @@ paths:
         блоки в ответе могут различаться. Если подходящих изменений не было,
         соответствующий `block` равен `null`, а баланс — нулю.
 
+        Изменением считается отличие баланса на конец блока от баланса на конец
+        предыдущего. Перевод самому себе, перевод нулевой суммы и взаимно
+        погашенные переводы внутри блока `block` не обновляют.
+
+        ETH индексируется со стартового блока `nativeStartBlock` (см.
+        `GET /eth/{netType}/indexer/state`). Если подходящих изменений ETH после
+        него не было, возвращается баланс на стартовом блоке: при ненулевом
+        балансе `block` указывает на стартовый блок, при нулевом — равен `null`.
+        Пока индексация не дошла до стартового блока, запрос с `ETH` получает
+        `503`.
+
         ## Какие активы возвращаются
 
         Набор активов задаёт обязательный параметр `asset` (он повторяемый).
@@ -173,6 +206,8 @@ paths:
         Пустой `tokens` означает «ни один токен не запрошен», а не «у адреса нет
         токенов». `indexerHead` возвращается всегда. Без параметра `asset` —
         `400 MISSING_ASSET`, с неизвестным символом — `400 INVALID_ASSET`.
+        Токен, которого нет в `GET /eth/{netType}/tokens` для выбранной сети, —
+        тоже `400 INVALID_ASSET`.
 
         ## Как `isFinalized` влияет на результат
 
@@ -216,6 +251,10 @@ paths:
         - Актив не менялся никогда. При любом значении параметра — нулевой
           баланс и `block: null`.
 
+        Для ETH нулевой баланс в последних двух примерах означает, что он был
+        нулевым и на стартовом блоке; иначе возвращается баланс на стартовом
+        блоке.
+
         Нулевой баланс при `isFinalized=true` — не ошибка, а следствие того,
         что все изменения актива попали в ещё не финализированные блоки, и они
         были проигнорированы. Такой ответ возвращается с кодом `200`, а не `404`.
@@ -243,7 +282,7 @@ paths:
                 $ref: '#/components/schemas/EthBalancesResponse'
               examples:
                 unfinalized:
-                  summary: Разные блоки изменений у нативного баланса и токенов (asset=ETH&asset=USDC&asset=STRUBS)
+                  summary: Разные блоки изменений у нативного баланса и токенов (asset=ETH&asset=USDC&asset=STRUBS&isFinalized=false)
                   value:
                     address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                     native:
@@ -257,7 +296,7 @@ paths:
                         hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
                         timestamp: '2026-11-27T06:55:23Z'
                     tokens:
-                      - contractAddress: '0x1E4F32D4c7eA11d2A4d1eF9b3dD8D2c4a3aF5E0b'
+                      - contractAddress: '0x1E4F32d4C7eA11d2A4d1ef9B3dD8D2c4a3AF5E0b'
                         symbol: STRUBS
                         decimals: 18
                         raw: '2500000000000000000000'
@@ -266,7 +305,7 @@ paths:
                           isFinalized: true
                           number: 20998000
                           hash: '0x2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c'
-                          timestamp: '2026-11-27T06:15:02Z'
+                          timestamp: '2026-11-27T00:15:23Z'
                       - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
                         symbol: USDC
                         decimals: 6
@@ -276,12 +315,12 @@ paths:
                           isFinalized: false
                           number: 21000005
                           hash: '0x5d6e7f8a9b0c1d2e9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c'
-                          timestamp: '2026-11-27T06:56:31Z'
+                          timestamp: '2026-11-27T06:56:23Z'
                     indexerHead:
                       isFinalized: false
                       number: 21000042
                       hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
-                      timestamp: '2026-11-27T06:57:04Z'
+                      timestamp: '2026-11-27T07:03:47Z'
                 finalized:
                   summary: Только финализированные блоки изменений (isFinalized=true)
                   value:
@@ -295,7 +334,7 @@ paths:
                         isFinalized: true
                         number: 20999936
                         hash: '0x4c1b8e2d9a7f6c3b5e8d1a0f9c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f'
-                        timestamp: '2026-11-27T06:42:11Z'
+                        timestamp: '2026-11-27T06:42:35Z'
                     tokens:
                       - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
                         symbol: USDC
@@ -306,14 +345,14 @@ paths:
                           isFinalized: true
                           number: 20999000
                           hash: '0x7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f'
-                          timestamp: '2026-11-27T06:22:47Z'
+                          timestamp: '2026-11-27T03:35:23Z'
                     indexerHead:
                       isFinalized: false
                       number: 21000042
                       hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
-                      timestamp: '2026-11-27T06:57:04Z'
+                      timestamp: '2026-11-27T07:03:47Z'
                 tokens_only:
-                  summary: Запрошены только токены — native равен null (asset=USDC)
+                  summary: Запрошены только токены — native равен null (asset=USDC&isFinalized=false)
                   value:
                     address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                     native: null
@@ -327,12 +366,12 @@ paths:
                           isFinalized: false
                           number: 21000005
                           hash: '0x5d6e7f8a9b0c1d2e9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c'
-                          timestamp: '2026-11-27T06:56:31Z'
+                          timestamp: '2026-11-27T06:56:23Z'
                     indexerHead:
                       isFinalized: false
                       number: 21000042
                       hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
-                      timestamp: '2026-11-27T06:57:04Z'
+                      timestamp: '2026-11-27T07:03:47Z'
                 never_changed:
                   summary: Адрес без активности — блоки изменений равны null
                   value:
@@ -344,7 +383,7 @@ paths:
                       formatted: '0.0'
                       block: null
                     tokens:
-                      - contractAddress: '0x1E4F32D4c7eA11d2A4d1eF9b3dD8D2c4a3aF5E0b'
+                      - contractAddress: '0x1E4F32d4C7eA11d2A4d1ef9B3dD8D2c4a3AF5E0b'
                         symbol: STRUBS
                         decimals: 18
                         raw: '0'
@@ -360,17 +399,170 @@ paths:
                       isFinalized: false
                       number: 21000042
                       hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
-                      timestamp: '2026-11-27T06:57:04Z'
+                      timestamp: '2026-11-27T07:03:47Z'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
       security:
         - ApiKeyAuth: []
 
-  /eth/{netType}/balances/at/{blockHash}:
+  /eth/{netType}/addresses/{address}/balances/at:
+    get:
+      tags: [Ethereum]
+      operationId: getEthAddressBalancesAtBlock
+      summary: Получить балансы адреса Ethereum на указанном блоке
+      description: |
+        Возвращает нативный баланс ETH и балансы ERC-20 токенов для адреса
+        **на указанном блоке** — аналог
+        `GET /btc/{netType}/addresses/{address}/balance/at` для Ethereum.
+
+        В отличие от `GET /eth/{netType}/addresses/{address}/balances`, где
+        активы выбираются по `isFinalized`, здесь срез задаёт клиент: блок —
+        высотой (`blockNumber`) или временем блока (`block_timestamp`), но не
+        тем и другим одновременно.
+
+        Формат ответа — как у `GET /eth/{netType}/addresses/{address}/balances`:
+        `native`, `tokens` и `indexerHead`, состав зависит от параметра `asset`.
+        Для каждого актива берётся последний блок не выше указанного, в котором
+        именно этот актив изменялся на адресе: если актив менялся в самом блоке
+        среза — баланс на нём, иначе — на ближайшем предшествующем блоке с
+        изменением. Если изменений не было — нулевой баланс и `block: null`
+        (код `200`, не `404`).
+
+        Для ETH: если изменений ETH после стартового блока `nativeStartBlock` не
+        было, возвращается баланс на стартовом блоке (при ненулевом балансе
+        `block` указывает на стартовый блок). Срез ниже стартового блока с
+        `asset=ETH` — `400 BLOCK_BEFORE_INDEX_START`.
+
+        Параметр `isFinalized` не принимается: финализированность блока
+        отражается в `block.isFinalized` для каждого актива (свой блок у
+        нативного и у каждого токена) и в `indexerHead`.
+
+        ## Как задать блок
+
+        Ровно один из двух параметров:
+
+        - `blockNumber` — высота блока (int64 ≥ 0). Выше головы индексера —
+          `400 BLOCK_NOT_FOUND`; нечисловое или отрицательное —
+          `400 INVALID_BLOCK`;
+        - `block_timestamp` — время блока (UTC, RFC 3339), транслируется в
+          ближайший блок сверху: блок с минимальным `timestamp >= block_timestamp`
+          по временам блоков в индексе. Не по формату — `400 INVALID_BLOCK`;
+          раньше первого проиндексированного блока или позже головы индексера —
+          `400 BLOCK_NOT_FOUND`.
+
+        `blockNumber` и `block_timestamp` взаимоисключающие: одновременно оба —
+        `400 INVALID_BLOCK`; не передан ни один — `400 INVALID_BLOCK`.
+      parameters:
+        - $ref: '#/components/parameters/EthNetType'
+        - $ref: '#/components/parameters/EthAddress'
+        - $ref: '#/components/parameters/EthAsset'
+        - $ref: '#/components/parameters/AtBlockNumber'
+        - $ref: '#/components/parameters/AtBlockTimestamp'
+      responses:
+        '200':
+          description: |
+            Успешный ответ. Возвращается и для адреса без активности —
+            нулевые балансы, `block: null`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EthBalancesResponse'
+              examples:
+                atBlock:
+                  summary: Баланс на указанной высоте (asset=ETH&asset=USDC&blockNumber=21000000)
+                  value:
+                    address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
+                    native:
+                      symbol: ETH
+                      decimals: 18
+                      raw: '500000000000000000'
+                      formatted: '0.5'
+                      block:
+                        isFinalized: true
+                        number: 20999936
+                        hash: '0x4c1b8e2d9a7f6c3b5e8d1a0f9c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f'
+                        timestamp: '2026-11-27T06:42:35Z'
+                    tokens:
+                      - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+                        symbol: USDC
+                        decimals: 6
+                        raw: '5000000'
+                        formatted: '5.0'
+                        block:
+                          isFinalized: false
+                          number: 21000000
+                          hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                          timestamp: '2026-11-27T06:55:23Z'
+                    indexerHead:
+                      isFinalized: false
+                      number: 21000042
+                      hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
+                      timestamp: '2026-11-27T07:03:47Z'
+                byTimestamp:
+                  summary: Блок задан временем блока (asset=USDC&block_timestamp=2026-11-27T06:55:23Z)
+                  value:
+                    address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
+                    native: null
+                    tokens:
+                      - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+                        symbol: USDC
+                        decimals: 6
+                        raw: '5000000'
+                        formatted: '5.0'
+                        block:
+                          isFinalized: false
+                          number: 21000000
+                          hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                          timestamp: '2026-11-27T06:55:23Z'
+                    indexerHead:
+                      isFinalized: false
+                      number: 21000042
+                      hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
+                      timestamp: '2026-11-27T07:03:47Z'
+                empty:
+                  summary: До указанного блока адрес не встречался
+                  value:
+                    address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
+                    native:
+                      symbol: ETH
+                      decimals: 18
+                      raw: '0'
+                      formatted: '0.0'
+                      block: null
+                    tokens:
+                      - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+                        symbol: USDC
+                        decimals: 6
+                        raw: '0'
+                        formatted: '0.0'
+                        block: null
+                    indexerHead:
+                      isFinalized: false
+                      number: 21000042
+                      hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
+                      timestamp: '2026-11-27T07:03:47Z'
+        '400':
+          $ref: '#/components/responses/EthAtBlockBadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+      security:
+        - ApiKeyAuth: []
+
+  /eth/{netType}/balances/at:
     post:
       tags: [Ethereum]
       operationId: getEthBalancesBatch
@@ -381,17 +573,21 @@ paths:
         `GET /eth/{netType}/addresses/{address}/balances` для каждого адреса: тот же
         состав полей и тот же `indexerHead`, вынесенный в корень.
 
-        Блок задаётся в пути (`blockHash`) — хешем блока, а не высотой. По хешу
-        определяется высота блока, и дальше для каждого актива и каждого адреса
-        берётся последний блок не выше этой высоты, в котором этот актив
-        изменялся: если актив менялся в самом блоке `blockHash` — баланс на нём,
+        Блок задаётся полями тела запроса — высотой (`blockNumber`) или
+        временем блока (`block_timestamp`), но не тем и другим одновременно
+        (нужен ровно один из двух). `block_timestamp` (UTC, RFC 3339) транслируется в
+        ближайший блок сверху — блок с минимальным `timestamp >= block_timestamp`
+        по временам блоков в индексе. Дальше для каждого актива и каждого
+        адреса берётся последний блок не выше полученной высоты, в котором этот
+        актив изменялся: если актив менялся в самом блоке среза — баланс на нём,
         иначе — на ближайшем предшествующем блоке с изменением. Признак
-        финализированности в запросе не передаётся — он определяется самим
-        блоком `blockHash` и отражается в `block.isFinalized`.
+        финализированности в запросе не передаётся: финализирован ли сам срез,
+        показывает `block.isFinalized` в корне результата. `block.isFinalized`
+        внутри баланса описывает блок последнего изменения актива.
 
-        Хеш однозначно задаёт блок и меняется при реорге, поэтому выбор среза
-        одинаков у всех клиентов и не зависит от того, как высота «сдвинулась»
-        между запросами.
+        Тело запроса содержит `blockNumber` (int64 ≥ 0) либо `block_timestamp`
+        (`date-time`, RFC 3339) — ровно одно из двух, — а также `addresses` и
+        `assets`; неизвестные поля — `400 INVALID_BODY`.
 
         Список адресов передаётся в теле запроса (`addresses`), активы — в
         `assets` (та же семантика, что у параметра `asset` одиночной ручки:
@@ -402,28 +598,39 @@ paths:
 
         Если в списке есть одинаковые адреса (в любом регистре), они
         возвращаются по одному разу в порядке первого вхождения:
-        дубликаты схлопываются, `data` может быть короче `addresses`.
+        дубликаты схлопываются, `data` может быть короче `addresses`. Лимит
+        в 1000 адресов проверяется до схлопывания. Дубликаты в `assets` тоже
+        схлопываются.
 
         Ограничения:
 
-        - `addresses` — от `1` до `1000` элементов; пустой список — `400
-          INVALID_ADDRESS`, больше 1000 — `400 INVALID_LIMIT`;
+        - `addresses` — от `1` до `1000` элементов; пустой или отсутствующий
+          список — `400 INVALID_ADDRESS`, больше 1000 — `400 INVALID_LIMIT`;
         - `assets` — от `1` элемента, значения из того же набора, что у
           query-параметра `asset` (`EthAsset`): `ETH`, `RUBS`, `STRUBS`, `USDC`,
           `USDT`, `WBTC`; пустой или отсутствующий — `400 MISSING_ASSET`,
           неизвестный символ — `400 INVALID_ASSET`;
         - адрес не по формату EVM — `400 INVALID_ADDRESS`;
-        - неизвестное поле в теле — `400 INVALID_BODY`.
+        - неизвестное поле в теле, некорректный JSON или неверный тип поля —
+          `400 INVALID_BODY`.
 
-        Ограничения `blockHash`:
+        Ограничения блока:
 
-        - строка не по формату `0x` + 64 hex-символа — `400 INVALID_BLOCK`;
-        - блок с таким хешем не найден в индексе (в том числе ещё не
-          проиндексирован или отменён реоргом) — `400 BLOCK_NOT_FOUND`.
+        - не передан ни `blockNumber`, ни `block_timestamp`, либо переданы оба
+          сразу — `400 INVALID_BLOCK`;
+        - `blockNumber` нечисловой или отрицательный — `400 INVALID_BLOCK`;
+        - `block_timestamp` не в формате RFC 3339 — `400 INVALID_BLOCK`;
+        - блок выше головы индексера (`indexerHead.number`), а для
+          `block_timestamp` — раньше первого проиндексированного блока или
+          позже головы индексера, — `400 BLOCK_NOT_FOUND`;
+        - среди `assets` есть `ETH`, а блок ниже стартового блока индексации ETH
+          (`nativeStartBlock`) — `400 BLOCK_BEFORE_INDEX_START`. Токены на таком
+          блоке можно запросить без `ETH`.
 
-        Блок `blockHash` может быть ещё не финализированным: тогда балансы на
-        нём помечены `block.isFinalized: false` и могут измениться при реорге.
-        Для финализированного среза передайте хеш финализированного блока
+        Блок среза может быть ещё не финализированным: тогда в корне
+        результата `block.isFinalized: false`, и балансы могут измениться при
+        реорге.
+        Для финализированного среза передайте высоту финализированного блока
         (см. `GET /eth/{netType}/indexer/state`).
 
         Ответ для адреса без активности — нулевые балансы и `block: null`
@@ -445,7 +652,6 @@ paths:
         количества опросов.
       parameters:
         - $ref: '#/components/parameters/EthNetType'
-        - $ref: '#/components/parameters/EthBlockHash'
       requestBody:
         required: true
         content:
@@ -454,15 +660,17 @@ paths:
               $ref: '#/components/schemas/EthBalancesBatchRequest'
             examples:
               single_asset:
-                summary: Два адреса, ETH и USDC
+                summary: Два адреса, ETH и USDC, срез по высоте блока
                 value:
+                  blockNumber: 21000000
                   addresses:
                     - '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                     - '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B'
                   assets: [ETH, USDC]
-              only_tokens:
-                summary: Только токены
+              by_timestamp:
+                summary: Только токены, срез по времени блока
                 value:
+                  block_timestamp: '2026-11-27T06:55:23Z'
                   addresses:
                     - '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                   assets: [USDC, USDT]
@@ -478,8 +686,8 @@ paths:
                 `GET /eth/{netType}/balances/at/requests/{requestId}`.
               schema:
                 type: string
-                format: uri
-              example: /eth/{netType}/balances/at/requests/3f1e9a52-8c74-4b1d-9e0a-2c5b7d6f1a48
+                format: uri-reference
+              example: /eth/mainnet/balances/at/requests/3f1e9a52-8c74-4b1d-9e0a-2c5b7d6f1a48
             Retry-After:
               description: Рекомендуемая задержка перед первым опросом, секунды.
               schema:
@@ -501,77 +709,122 @@ paths:
             Ошибка валидации запроса. Стабильно значим только `code`;
             `message` — для диагностики, его текст может меняться.
             Возможные коды: `INVALID_BLOCK`, `BLOCK_NOT_FOUND`,
+            `BLOCK_BEFORE_INDEX_START`,
             `INVALID_ADDRESS`, `INVALID_LIMIT`, `MISSING_ASSET`,
             `INVALID_ASSET`, `INVALID_BODY`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/EthError'
               examples:
                 invalid_block:
-                  summary: blockHash не по формату
+                  summary: blockNumber нечисловой или отрицательный
                   value:
-                    code: INVALID_BLOCK
-                    message: 'blockHash must be 0x-prefixed 32-byte hex string'
+                    error:
+                      code: INVALID_BLOCK
+                      message: 'blockNumber must be a non-negative integer'
+                      details:
+                        parameter: blockNumber
+                conflicting_block_params:
+                  summary: Указаны оба поля — blockNumber и block_timestamp
+                  value:
+                    error:
+                      code: INVALID_BLOCK
+                      message: 'blockNumber and block_timestamp are mutually exclusive'
+                      details:
+                        parameters: [blockNumber, block_timestamp]
+                missing_block:
+                  summary: Не передано ни blockNumber, ни block_timestamp
+                  value:
+                    error:
+                      code: INVALID_BLOCK
+                      message: 'either blockNumber or block_timestamp is required'
+                invalid_block_timestamp:
+                  summary: block_timestamp не в формате RFC 3339
+                  value:
+                    error:
+                      code: INVALID_BLOCK
+                      message: 'block_timestamp must be an RFC 3339 date-time'
+                      details:
+                        parameter: block_timestamp
                 block_not_found:
-                  summary: Блок с таким хешем не найден в индексе
+                  summary: Блок выше головы индексера
                   value:
-                    code: BLOCK_NOT_FOUND
-                    message: 'Block not found in index'
-                    details:
-                      blockHash: '0x0000000000000000000000000000000000000000000000000000000000000000'
+                    error:
+                      code: BLOCK_NOT_FOUND
+                      message: 'blockNumber 999999999 is above the indexer head 21000042'
+                      details:
+                        parameter: blockNumber
+                block_before_index_start:
+                  summary: ETH запрошен на блоке ниже стартового
+                  value:
+                    error:
+                      code: BLOCK_BEFORE_INDEX_START
+                      message: 'ETH is indexed starting from block 20000000'
+                      details:
+                        asset: ETH
+                        nativeStartBlock: 20000000
                 invalid_address:
                   summary: Адрес не по формату EVM
                   value:
-                    code: INVALID_ADDRESS
-                    message: 'Address is not a valid EVM address'
-                    details:
-                      address: 'not-an-address'
+                    error:
+                      code: INVALID_ADDRESS
+                      message: 'Address is not a valid EVM address'
+                      details:
+                        address: 'not-an-address'
                 invalid_limit:
                   summary: Превышен лимит адресов
                   value:
-                    code: INVALID_LIMIT
-                    message: 'Too many addresses: max 1000 per request'
-                    details:
-                      count: 1001
-                      max: 1000
+                    error:
+                      code: INVALID_LIMIT
+                      message: 'Too many addresses: max 1000 per request'
+                      details:
+                        count: 1001
+                        max: 1000
                 missing_asset:
                   summary: Список активов пуст или отсутствует
                   value:
-                    code: MISSING_ASSET
-                    message: 'assets must contain at least one asset'
+                    error:
+                      code: MISSING_ASSET
+                      message: 'assets must contain at least one asset'
                 invalid_asset:
                   summary: Неизвестный символ актива
                   value:
-                    code: INVALID_ASSET
-                    message: 'Unknown asset symbol'
-                    details:
-                      asset: DAI
-                      allowed: [ETH, RUBS, STRUBS, USDC, USDT, WBTC]
+                    error:
+                      code: INVALID_ASSET
+                      message: 'Unknown asset symbol'
+                      details:
+                        asset: DAI
+                        allowed: [ETH, RUBS, STRUBS, USDC, USDT, WBTC]
                 invalid_body:
                   summary: В теле неизвестное поле
                   value:
-                    code: INVALID_BODY
-                    message: 'Unknown field in request body'
-                    details:
-                      field: asset
+                    error:
+                      code: INVALID_BODY
+                      message: 'Unknown field in request body'
+                      details:
+                        field: asset
                 empty_addresses:
                   summary: Пустой список адресов
                   value:
-                    code: INVALID_ADDRESS
-                    message: 'addresses must contain at least one address'
+                    error:
+                      code: INVALID_ADDRESS
+                      message: 'addresses must contain at least one address'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '415':
           description: |
             Тело запроса не `application/json`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/EthError'
               examples:
                 unsupported_media_type:
                   value:
-                    code: UNSUPPORTED_MEDIA_TYPE
-                    message: 'Content-Type must be application/json'
+                    error:
+                      code: UNSUPPORTED_MEDIA_TYPE
+                      message: 'Content-Type must be application/json'
         '429':
           description: |
             Превышен лимит запросов. Перед повтором следует выдержать
@@ -587,14 +840,19 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/EthError'
               examples:
                 rate_limited:
                   value:
-                    code: RATE_LIMITED
-                    message: 'Too many requests'
+                    error:
+                      code: RATE_LIMITED
+                      message: 'Too many requests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
       security:
-        - APIKeyAuth: []
+        - ApiKeyAuth: []
 
   /eth/{netType}/balances/at/requests/{requestId}:
     get:
@@ -603,15 +861,27 @@ paths:
       summary: Получить результат расчёта балансов по нескольким адресам
       description: |
         Возвращает статус и результат запроса, созданного
-        `POST /eth/{netType}/balances/at/{blockHash}`.
+        `POST /eth/{netType}/balances/at`.
 
         Пока расчёт не завершён, возвращается `202` со статусом `pending`;
         после завершения — `200` со статусом `done` и балансами по всем
         переданным адресам. В обоих ответах возвращается `blockHash` — хеш
-        блока, для которого был создан запрос.
+        блока среза, для которого был создан запрос.
 
         Результат всегда возвращается для адресов без активности (нулевые
         балансы, `block: null`). Неизвестный `requestId` — `404 NOT_FOUND`.
+        Так же отвечает запрос с `requestId`, созданным для другого `netType`
+        или с другим API-ключом.
+
+        Если расчёт не удался, возвращается `409` со статусом `failed`. Код
+        `BLOCK_NOT_FOUND` — блок `blockHash` отменён реоргом до завершения
+        расчёта; `INTERNAL_ERROR` — внутренняя ошибка. Статус окончательный:
+        нужен новый `POST`.
+
+        Готовый результат не пересчитывается, даже если блок среза позже
+        отменён реоргом. Результат хранится не менее 24 часов после завершения
+        расчёта, затем — `404 NOT_FOUND`.
+
         Формат `requestId` — UUID (`8-4-4-4-12` hex); строка не по формату —
         `400 INVALID_REQUEST_ID`.
 
@@ -634,6 +904,11 @@ paths:
                     requestId: '3f1e9a52-8c74-4b1d-9e0a-2c5b7d6f1a48'
                     status: done
                     blockHash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                    block:
+                      isFinalized: false
+                      number: 21000000
+                      hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                      timestamp: '2026-11-27T06:55:23Z'
                     data:
                       - address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                         native:
@@ -642,10 +917,10 @@ paths:
                           raw: '1000000000000000000'
                           formatted: '1.0'
                           block:
-                            isFinalized: true
-                            number: 20999936
-                            hash: '0x4c1b8e2d9a7f6c3b5e8d1a0f9c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f'
-                            timestamp: '2026-11-27T06:42:11Z'
+                            isFinalized: false
+                            number: 21000000
+                            hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                            timestamp: '2026-11-27T06:55:23Z'
                         tokens:
                           - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
                             symbol: USDC
@@ -656,7 +931,7 @@ paths:
                               isFinalized: true
                               number: 20999000
                               hash: '0x7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f'
-                              timestamp: '2026-11-27T06:22:47Z'
+                              timestamp: '2026-11-27T03:35:23Z'
                       - address: '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B'
                         native:
                           symbol: ETH
@@ -675,13 +950,18 @@ paths:
                       isFinalized: false
                       number: 21000042
                       hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
-                      timestamp: '2026-11-27T06:57:04Z'
+                      timestamp: '2026-11-27T07:03:47Z'
                 only_tokens:
                   summary: Запрошены только токены — native равен null
                   value:
                     requestId: '7b2c4d6e-1f3a-4c5b-8d9e-0a1b2c3d4e5f'
                     status: done
                     blockHash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                    block:
+                      isFinalized: false
+                      number: 21000000
+                      hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                      timestamp: '2026-11-27T06:55:23Z'
                     data:
                       - address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                         native: null
@@ -695,7 +975,7 @@ paths:
                               isFinalized: true
                               number: 20999000
                               hash: '0x7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f'
-                              timestamp: '2026-11-27T06:22:47Z'
+                              timestamp: '2026-11-27T03:35:23Z'
                           - contractAddress: '0xdAC17F958D2ee523a2206206994597C13D831ec7'
                             symbol: USDT
                             decimals: 6
@@ -706,7 +986,7 @@ paths:
                       isFinalized: false
                       number: 21000042
                       hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
-                      timestamp: '2026-11-27T06:57:04Z'
+                      timestamp: '2026-11-27T07:03:47Z'
         '202':
           description: |
             Расчёт ещё выполняется. Нужно повторить запрос позже.
@@ -730,14 +1010,34 @@ paths:
                     blockHash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
         '400':
           $ref: '#/components/responses/BatchResultBadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '404':
           $ref: '#/components/responses/BatchResultNotFound'
+        '409':
+          description: Расчёт завершился ошибкой. Нужно создать новый запрос.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EthBalancesBatchResultFailed'
+              examples:
+                block_reorged:
+                  summary: Блок отменён реоргом до завершения расчёта
+                  value:
+                    requestId: '3f1e9a52-8c74-4b1d-9e0a-2c5b7d6f1a48'
+                    status: failed
+                    blockHash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
+                    error:
+                      code: BLOCK_NOT_FOUND
+                      message: 'block was reorged before the calculation finished'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
       security:
-        - APIKeyAuth: []
+        - ApiKeyAuth: []
 
   /eth/{netType}/indexer/state:
     get:
@@ -756,9 +1056,17 @@ paths:
 
         `head.number` — высота последнего обработанного блока; блоки выше неё
         ещё не проиндексированы. `finalizedHead` — самый свежий
-        финализированный блок (голова индексера минус глубина финализации,
-        например 64 блока). Если индексация ещё не дошла до финализированной
-        высоты, `finalizedHead` отстаёт от `head`.
+        финализированный блок: меньшая из двух высот — блока с тегом `finalized`
+        ноды и `head`. Если индексация ещё не дошла до финализированной высоты
+        сети, `finalizedHead` совпадает с `head`, а `head.isFinalized` равен
+        `true`.
+
+        Отставание индексера — не причина для `503`: ручка отвечает `200` и
+        показывает фактическую голову. `503` — только если состояние недоступно.
+
+        `nativeStartBlock` — стартовый блок индексации ETH: на нём известен
+        начальный баланс, события ETH есть со следующего блока. Значение задаётся
+        конфигурацией и может уменьшиться, если история догружена назад.
 
         `head` совпадает с `indexerHead` из ответов балансов, а
         `finalizedHead.number` — граница `finalized_height` в ответах событий и
@@ -779,22 +1087,29 @@ paths:
                 state:
                   value:
                     chain: eth
+                    nativeStartBlock: 20000000
                     head:
                       isFinalized: false
                       number: 21000042
-                      hash: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
-                      timestamp: '2026-11-27T06:58:41Z'
+                      hash: '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b'
+                      timestamp: '2026-11-27T07:03:47Z'
                     finalizedHead:
                       isFinalized: true
                       number: 20999936
                       hash: '0x4c1b8e2d9a7f6c3b5e8d1a0f9c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f'
-                      timestamp: '2026-11-27T06:42:11Z'
+                      timestamp: '2026-11-27T06:42:35Z'
+        '400':
+          $ref: '#/components/responses/EthNetTypeBadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
       security:
-        - APIKeyAuth: []
+        - ApiKeyAuth: []
 
   /eth/{netType}/tokens:
     get:
@@ -830,28 +1145,34 @@ paths:
                 default:
                   value:
                     items:
-                      - contractAddress: '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+                      - contractAddress: '0x1111111111111111111111111111111111111111'
                         symbol: RUBS
                         name: Рублёвый стейблкоин
                         decimals: 18
-                      - contractAddress: '0xdAC17F958D2ee523a2206206994597C13D831ec7'
-                        symbol: USDT
-                        name: Tether USD
-                        decimals: 6
-                      - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
-                        symbol: USDC
-                        name: USD Coin
-                        decimals: 6
+                      - contractAddress: '0x1E4F32d4C7eA11d2A4d1ef9B3dD8D2c4a3AF5E0b'
+                        symbol: STRUBS
+                        name: Стейк-версия RUBS
+                        decimals: 18
                       - contractAddress: '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599'
                         symbol: WBTC
                         name: Wrapped BTC
                         decimals: 8
-                      - contractAddress: '0x1E4F32D4c7eA11d2A4d1eF9b3dD8D2c4a3aF5E0b'
-                        symbol: STRUBS
-                        name: Стейк-версия RUBS
-                        decimals: 18
+                      - contractAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+                        symbol: USDC
+                        name: USD Coin
+                        decimals: 6
+                      - contractAddress: '0xdAC17F958D2ee523a2206206994597C13D831ec7'
+                        symbol: USDT
+                        name: Tether USD
+                        decimals: 6
+        '400':
+          $ref: '#/components/responses/EthNetTypeBadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
       security:
@@ -863,18 +1184,28 @@ paths:
       operationId: listEthAddressTransactions
       summary: Получить события адреса
       description: |
-        Возвращает историю событий ERC-20 адреса: адрес встречается в
-        `from_address` или `to_address`. У `deposit` заполнен только
-        `to_address` (получатель эмиссии), у `withdrawal` — только
+        Возвращает историю адреса: события ERC-20 и изменения баланса ETH, где
+        адрес встречается в `from_address` или `to_address`. У `deposit` заполнен
+        только `to_address` (получатель эмиссии), у `withdrawal` — только
         `from_address` (адрес сжигания).
 
-        Возвращаются три типа событий: `token_transfer`,
-        `deposit`, `withdrawal`. Других значений `event_type` в ответе этого
-        метода не бывает.
+        События токенов: `token_transfer`, `deposit`, `withdrawal`. Изменения
+        баланса ETH: `native_transfer`, `native_internal`, `native_fee`,
+        `native_reward`, `native_withdrawal`, `native_protocol`. Описание типов —
+        в схеме `EthEvent`.
 
-        Изменения баланса нативной монеты (ETH) в историю не входят: их
-        индексация не запланирована. Поэтому поле `token` в каждом элементе
-        всегда заполнено, а `log_index` — всегда число.
+        У нативных событий `token: null` и `log_index: null`, `amount` — сумма в
+        wei. События `native_reward` и `native_withdrawal` не порождены
+        транзакцией: у них отсутствуют `tx_hash` и `tx_index`. У
+        `native_protocol` они есть только при уничтожении ETH в `SELFDESTRUCT`.
+
+        Переводы токенов с нулевой суммой возвращаются. Нативные переводы с
+        нулевой суммой событиями не считаются.
+
+        События ETH есть только в блоках выше `nativeStartBlock` (см.
+        `GET /eth/{netType}/indexer/state`), события токена — с блока деплоя его
+        контракта. Запрос более ранних блоков — не ошибка: в ответе будут только
+        имеющиеся события.
 
         История — это последовательность событий, а не дельта баланса: переводы,
         где итоговое значение у адреса не меняется (например, перевод самому
@@ -887,8 +1218,28 @@ paths:
         определяется роутом.
 
         События возвращаются от новых к старым: `block_number` по убыванию,
-        затем `tx_index` и `log_index` по убыванию. Транзакции без ERC-20
-        событий в историю не попадают.
+        внутри блока — сначала события вне транзакций, затем по убыванию
+        `tx_index`, затем по убыванию `id`.
+
+        ## Границы временем блока
+
+        Границы диапазона можно задать не только высотами (`from_block`,
+        `to_block`), но и временем блока: `from_timestamp` — аналог
+        `from_block`, `to_timestamp` — аналог `to_block` (UTC, RFC 3339).
+        Каждый timestamp транслируется в ближайший блок сверху — блок с
+        минимальным `timestamp >= timestamp` по временам блоков в индексе:
+        `from_timestamp` даёт `block_number >=` высоты этого блока,
+        `to_timestamp` — `block_number <=` высоты этого блока.
+
+        - `from_block` и `from_timestamp` взаимоисключающие, как и `to_block` и
+          `to_timestamp`: одновременно оба — `400 INVALID_BLOCK`;
+        - timestamp не в формате RFC 3339 — `400 INVALID_BLOCK`;
+        - timestamp раньше первого проиндексированного блока или позже головы
+          индексера (`snapshot_height`) — `400 BLOCK_NOT_FOUND`;
+        - транслированная нижняя граница больше верхней — `400 RANGE_TOO_WIDE`.
+
+        Одна граница может быть задана высотой, а другая — временем:
+        например, `from_block=20900000&to_timestamp=2026-11-27T06:55:23Z`.
       parameters:
         - $ref: '#/components/parameters/EthNetType'
         - $ref: '#/components/parameters/EthAddress'
@@ -897,6 +1248,8 @@ paths:
         - $ref: '#/components/parameters/SrcEventType'
         - $ref: '#/components/parameters/SrcFromBlock'
         - $ref: '#/components/parameters/SrcToBlock'
+        - $ref: '#/components/parameters/SrcFromTimestamp'
+        - $ref: '#/components/parameters/SrcToTimestamp'
       responses:
         '200':
           description: Страница событий. Пустой `data` — у адреса нет событий.
@@ -911,6 +1264,17 @@ paths:
                     snapshot_height: 21000042
                     finalized_height: 20999936
                     data:
+                      - id: 981236
+                        event_type: native_fee
+                        tx_hash: '0x3f1a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a'
+                        block_number: 21000000
+                        tx_index: 12
+                        log_index: null
+                        block_time: '2026-11-27T06:55:23Z'
+                        token: null
+                        amount: '130000000000000'
+                        direction: outgoing
+                        from_address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                       - id: 981234
                         event_type: token_transfer
                         tx_hash: '0x3f1a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a'
@@ -934,7 +1298,7 @@ paths:
                         block_number: 20999980
                         tx_index: 5
                         log_index: 12
-                        block_time: '2026-11-27T06:41:08Z'
+                        block_time: '2026-11-27T06:51:23Z'
                         token:
                           id: 2
                           address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
@@ -943,9 +1307,8 @@ paths:
                           decimals: 6
                         amount: '250000000'
                         direction: incoming
-                        from_address: '0x28C6c06298d514Db089934071355E5743bf21d60'
                         to_address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
-                    next_cursor: 'eyJ2IjoxLCJibG9ja19udW1iZXIiOjIxMDAwMDAwLCJ0eF9pbmRleCI6MTIsImxvZ19pbmRleCI6MzQsImlkIjo5ODEyMzR9'
+                    next_cursor: 'eyJ2IjoxLCJibG9ja19udW1iZXIiOjIwOTk5OTgwLCJ0eF9pbmRleCI6NSwibG9nX2luZGV4IjoxMiwiaWQiOjk4MTIzMH0'
                 empty:
                   summary: У адреса нет событий
                   value:
@@ -954,8 +1317,12 @@ paths:
                     data: []
         '400':
           $ref: '#/components/responses/TransactionsBadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
       security:
@@ -967,12 +1334,20 @@ paths:
       operationId: getEthTransaction
       summary: Получить транзакцию по хешу
       description: |
-        Возвращает транзакцию и её события ERC-20 (`token_transfer`, `deposit`,
-        `withdrawal`) — см. описание `event_type` в схеме `EthEvent`.
+        Возвращает транзакцию и её события: ERC-20 (`token_transfer`, `deposit`,
+        `withdrawal`) и изменения баланса ETH (`native_transfer`,
+        `native_internal`, `native_fee` и `native_protocol` при `SELFDESTRUCT`) —
+        см. описание `event_type` в схеме `EthEvent`.
 
-        Изменения баланса нативной монеты (ETH) в историю не входят: их
-        индексация не запланирована. Поэтому `token` у каждого события заполнен,
-        а `log_index` — всегда число.
+        Доступна любая проиндексированная транзакция, в том числе неуспешная: у
+        неё в `events` есть `native_fee`, но нет переводов.
+
+        Выше `nativeStartBlock` индексируются все транзакции. В этом блоке и ниже —
+        только транзакции с событиями ERC-20, без событий ETH; остальные получают
+        `404`.
+
+        Роут не привязан к адресу, поэтому поля `direction` в событиях нет:
+        влияние на баланс определяется по `from_address` и `to_address`.
 
         `events_count` считает все события транзакции в `events`;
         `transfers_count` — только события типа `token_transfer`.
@@ -996,7 +1371,7 @@ paths:
                 $ref: '#/components/schemas/EthTransactionResponse'
               examples:
                 token_transfer:
-                  summary: ERC-20 transfer и сжигание USDC в одной транзакции
+                  summary: ERC-20 transfer, сжигание USDC и комиссия в одной транзакции
                   value:
                     snapshot_height: 21000042
                     finalized_height: 20999936
@@ -1004,7 +1379,7 @@ paths:
                       hash: '0x3f1a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a'
                       block_number: 21000000
                       tx_index: 12
-                      events_count: 2
+                      events_count: 3
                       transfers_count: 1
                       events:
                         - id: 981234
@@ -1021,7 +1396,6 @@ paths:
                             name: USD Coin
                             decimals: 6
                           amount: '5000000'
-                          direction: outgoing
                           from_address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
                           to_address: '0x28C6c06298d514Db089934071355E5743bf21d60'
                         - id: 981235
@@ -1038,15 +1412,19 @@ paths:
                             name: USD Coin
                             decimals: 6
                           amount: '3000000'
-                          direction: incoming
                           from_address: '0x28C6c06298d514Db089934071355E5743bf21d60'
-                          to_address: '0x0d0707963952f2fBA59dD06f2b425ace40b492Fe'
-                no_events:
-                  summary: Транзакция без ERC-20 событий
-                  description: |
-                    Транзакция без событий ERC-20 (например, только перевод ETH)
-                    возвращается с пустым `events`: нативные события не
-                    индексируются.
+                        - id: 981236
+                          event_type: native_fee
+                          tx_hash: '0x3f1a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a'
+                          block_number: 21000000
+                          tx_index: 12
+                          log_index: null
+                          block_time: '2026-11-27T06:55:23Z'
+                          token: null
+                          amount: '130000000000000'
+                          from_address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
+                native_only:
+                  summary: Перевод ETH без событий ERC-20
                   value:
                     snapshot_height: 21000042
                     finalized_height: 20999936
@@ -1054,15 +1432,40 @@ paths:
                       hash: '0x8b2d4f6a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e1b2d'
                       block_number: 21000001
                       tx_index: 3
-                      events_count: 0
+                      events_count: 2
                       transfers_count: 0
-                      events: []
+                      events:
+                        - id: 981240
+                          event_type: native_transfer
+                          tx_hash: '0x8b2d4f6a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e1b2d'
+                          block_number: 21000001
+                          tx_index: 3
+                          log_index: null
+                          block_time: '2026-11-27T06:55:35Z'
+                          token: null
+                          amount: '1000000000000000000'
+                          from_address: '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B'
+                          to_address: '0x28C6c06298d514Db089934071355E5743bf21d60'
+                        - id: 981241
+                          event_type: native_fee
+                          tx_hash: '0x8b2d4f6a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e1b2d'
+                          block_number: 21000001
+                          tx_index: 3
+                          log_index: null
+                          block_time: '2026-11-27T06:55:35Z'
+                          token: null
+                          amount: '42000000000000'
+                          from_address: '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B'
         '400':
           $ref: '#/components/responses/TransactionBadRequest'
+        '401':
+          $ref: '#/components/responses/EthUnauthorized'
         '404':
           $ref: '#/components/responses/TransactionsNotFound'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
       security:
@@ -1248,10 +1651,27 @@ paths:
 
         Значение `blockNumber` выше головы индексера (`indexerHead.number`)
         отклоняется с `400 BLOCK_NOT_FOUND`: будущий блок ещё не проиндексирован.
+
+        ## Блок временем блока (`block_timestamp`)
+
+        Вместо высоты блок можно задать временем блока — query-параметром
+        `block_timestamp` (UTC, RFC 3339). Сервер транслирует его в ближайший
+        блок сверху: блок с минимальным `timestamp >= block_timestamp` по
+        временам блоков в индексе. Дальше баланс считается ровно так же, как по
+        полученной высоте.
+
+        `blockNumber` и `block_timestamp` взаимоисключающие: одновременно оба —
+        `400 INVALID_BLOCK`; не передан ни один — `400 INVALID_BLOCK`.
+        `block_timestamp` не в формате RFC 3339 — `400 INVALID_BLOCK_NUMBER`;
+        раньше первого проиндексированного блока или позже головы индексера —
+        `400 BLOCK_NOT_FOUND`.
+
+        Пример: `GET /btc/{netType}/addresses/{address}/balance/at?block_timestamp=2026-11-27T06:51:12Z`.
       parameters:
         - $ref: '#/components/parameters/BtcNetType'
         - $ref: '#/components/parameters/BtcAddress'
         - $ref: '#/components/parameters/BtcBlockHeight'
+        - $ref: '#/components/parameters/BtcBlockTimestamp'
       responses:
         '200':
           description: Успешный ответ. Возвращается и для адреса без активности.
@@ -1626,17 +2046,41 @@ paths:
         Значение больше `25` отклоняется с `400 INVALID_LIMIT`, меньше `1` —
         тоже.
 
-        Фильтра по диапазону блоков (`from_block`/`to_block`) нет: выдача идёт
-        по всей проиндексированной истории адреса, а нужное окно задаётся
-        размером страницы и курсором. Чтобы выгрузить историю до определённой
-        глубины, клиент останавливается при достижении нужного
-        `status.blockHeight`; чтобы получить срез на момент времени — фиксирует
-        `snapshot_height` текущего ответа.
+        ## Диапазон блоков
+
+        Выдачу можно ограничить диапазоном блоков — параметрами `from_block` и
+        `to_block` (включительно): возвращаются транзакции с
+        `status.blockHeight >= from_block` и `<= to_block`. Оба параметра
+        необязательны: без них выдача идёт по всей проиндексированной истории
+        адреса, как и раньше. Если `from_block > to_block` — `400 INVALID_BLOCK`.
+
+        Границы можно задать и временем блока: `from_timestamp` — аналог
+        `from_block`, `to_timestamp` — аналог `to_block` (UTC, RFC 3339).
+        Каждый timestamp транслируется в ближайший блок сверху — блок с
+        минимальным `timestamp >= timestamp` по временам блоков в индексе:
+        `from_timestamp` даёт `status.blockHeight >=` высоты этого блока,
+        `to_timestamp` — `status.blockHeight <=` высоты этого блока.
+
+        - `from_block` и `from_timestamp` взаимоисключающие, как и `to_block` и
+          `to_timestamp`: одновременно оба — `400 INVALID_BLOCK`;
+        - timestamp не в формате RFC 3339 — `400 INVALID_BLOCK_NUMBER`;
+        - timestamp раньше первого проиндексированного блока или позже головы
+          индексера (`snapshot_height`) — `400 BLOCK_NOT_FOUND`;
+        - транслированная нижняя граница больше верхней — `400 INVALID_BLOCK`.
+
+        Одна граница может быть задана высотой, а другая — временем: например,
+        `from_block=872300&to_timestamp=2026-11-27T06:58:41Z`. Диапазон
+        фиксируется курсором: переход на следующую страницу с другими
+        `from_block`/`to_block` (или их timestamp-аналогами) — `400 INVALID_CURSOR`.
       parameters:
         - $ref: '#/components/parameters/BtcNetType'
         - $ref: '#/components/parameters/BtcAddress'
         - $ref: '#/components/parameters/BtcLimit'
         - $ref: '#/components/parameters/BtcCursor'
+        - $ref: '#/components/parameters/BtcFromBlock'
+        - $ref: '#/components/parameters/BtcToBlock'
+        - $ref: '#/components/parameters/BtcFromTimestamp'
+        - $ref: '#/components/parameters/BtcToTimestamp'
       responses:
         '200':
           description: Страница транзакций. Пустой `data` — у адреса нет транзакций.
@@ -2230,6 +2674,175 @@ paths:
       security:
         - ApiKeyAuth: []
 
+  /tron/{netType}/addresses/{address}/balances/at:
+    get:
+      tags: [Tron]
+      operationId: getTronAddressBalancesAtBlock
+      summary: Получить балансы адреса TRON на указанном блоке
+      description: |
+        Возвращает свободный баланс TRX, замороженный (staked) TRX и балансы
+        TRC-20 токенов для адреса **на указанном блоке** — аналог
+        `GET /btc/{netType}/addresses/{address}/balance/at` для TRON.
+
+        В отличие от `GET /tron/{netType}/addresses/{address}/balances`, где
+        активы выбираются по `isFinalized`, здесь срез задаёт клиент: блок —
+        высотой (`blockNumber`) или временем блока (`block_timestamp`), но не
+        тем и другим одновременно.
+
+        Формат ответа и семантика `asset`/`staking` — как у
+        `GET /tron/{netType}/addresses/{address}/balances`: `native`, `staking`,
+        `tokens`, `indexerHead`. Для каждого значения (свободный TRX, каждая
+        цель заморозки, каждый токен) берётся последний блок не выше указанного,
+        в котором именно оно изменялось: если изменение было в самом блоке
+        среза — берётся он, иначе — ближайший предшествующий блок с изменением.
+        Если изменений не было — нулевой баланс и `block: null` (код `200`, не
+        `404`).
+
+        Параметр `isFinalized` не принимается: финализированность блока
+        (Solidified) отражается в `block.isFinalized` каждого значения и в
+        `indexerHead`.
+
+        ## Как задать блок
+
+        Ровно один из двух параметров:
+
+        - `blockNumber` — высота блока (int64 ≥ 0). Выше головы индексера —
+          `400 BLOCK_NOT_FOUND`; нечисловое или отрицательное —
+          `400 INVALID_BLOCK`;
+        - `block_timestamp` — время блока (UTC, RFC 3339), транслируется в
+          ближайший блок сверху: блок с минимальным `timestamp >= block_timestamp`
+          по временам блоков в индексе. Не по формату — `400 INVALID_BLOCK`;
+          раньше первого проиндексированного блока или позже головы индексера —
+          `400 BLOCK_NOT_FOUND`.
+
+        `blockNumber` и `block_timestamp` взаимоисключающие: одновременно оба —
+        `400 INVALID_BLOCK`; не передан ни один — `400 INVALID_BLOCK`.
+      parameters:
+        - $ref: '#/components/parameters/TronNetType'
+        - $ref: '#/components/parameters/TronAddress'
+        - $ref: '#/components/parameters/TronAsset'
+        - $ref: '#/components/parameters/TronStakingFilter'
+        - $ref: '#/components/parameters/AtBlockNumber'
+        - $ref: '#/components/parameters/AtBlockTimestamp'
+      responses:
+        '200':
+          description: |
+            Успешный ответ. Возвращается и для адреса без активности —
+            нулевые балансы, `block: null`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TronBalancesResponse'
+              examples:
+                atBlock:
+                  summary: Балансы на указанной высоте (asset=TRX&asset=USDT&blockNumber=68901234)
+                  value:
+                    address: 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
+                    native:
+                      symbol: TRX
+                      decimals: 6
+                      raw: '25000000'
+                      formatted: '25.0'
+                      block:
+                        isFinalized: false
+                        number: 68901234
+                        hash: '00000000041a7b5d9c1e3f2a4b6d8e0c1f3a5b7d9e2c4a6b8d0e1f3a5c7b9d2e'
+                        timestamp: '2026-11-27T06:55:21Z'
+                    staking:
+                      frozenForBandwidth:
+                        raw: '100000000'
+                        formatted: '100.0'
+                        block:
+                          isFinalized: false
+                          number: 68899990
+                          hash: '00000000041a6f1c8e3b5d7a9c2e4f6b8d0a1c3e5f7b9d2c4a6b8e0f1a3c5d7b'
+                          timestamp: '2026-11-26T18:12:03Z'
+                      frozenForEnergy:
+                        raw: '500000000'
+                        formatted: '500.0'
+                        block:
+                          isFinalized: true
+                          number: 68890011
+                          hash: '00000000041a5b7d9e2f4a6c8b0d1e3f5a7b9c2d4e6f8a0b1c3d5e7f9a2b4c6d'
+                          timestamp: '2026-11-26T14:03:47Z'
+                    tokens:
+                      - contractAddress: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'
+                        symbol: USDT
+                        decimals: 6
+                        raw: '100000000'
+                        formatted: '100.0'
+                        block:
+                          isFinalized: true
+                          number: 68900100
+                          hash: '00000000041a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e'
+                          timestamp: '2026-11-26T20:00:00Z'
+                    indexerHead:
+                      isFinalized: false
+                      number: 68901245
+                      hash: '00000000041a7d6f8a0b1c3d5e7f9a2b4c6d8e0f1a2b3c4d5e6f7a8b9c0d1e2f'
+                      timestamp: '2026-11-27T06:56:00Z'
+                byTimestamp:
+                  summary: Блок задан временем блока (asset=USDT&block_timestamp=2026-11-26T20:00:00Z)
+                  value:
+                    address: 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
+                    native: null
+                    staking: null
+                    tokens:
+                      - contractAddress: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'
+                        symbol: USDT
+                        decimals: 6
+                        raw: '100000000'
+                        formatted: '100.0'
+                        block:
+                          isFinalized: true
+                          number: 68900100
+                          hash: '00000000041a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e'
+                          timestamp: '2026-11-26T20:00:00Z'
+                    indexerHead:
+                      isFinalized: false
+                      number: 68901245
+                      hash: '00000000041a7d6f8a0b1c3d5e7f9a2b4c6d8e0f1a2b3c4d5e6f7a8b9c0d1e2f'
+                      timestamp: '2026-11-27T06:56:00Z'
+                empty:
+                  summary: До указанного блока адрес не встречался
+                  value:
+                    address: 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
+                    native:
+                      symbol: TRX
+                      decimals: 6
+                      raw: '0'
+                      formatted: '0.0'
+                      block: null
+                    staking:
+                      frozenForBandwidth:
+                        raw: '0'
+                        formatted: '0.0'
+                        block: null
+                      frozenForEnergy:
+                        raw: '0'
+                        formatted: '0.0'
+                        block: null
+                    tokens:
+                      - contractAddress: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'
+                        symbol: USDT
+                        decimals: 6
+                        raw: '0'
+                        formatted: '0.0'
+                        block: null
+                    indexerHead:
+                      isFinalized: false
+                      number: 68901245
+                      hash: '00000000041a7d6f8a0b1c3d5e7f9a2b4c6d8e0f1a2b3c4d5e6f7a8b9c0d1e2f'
+                      timestamp: '2026-11-27T06:56:00Z'
+        '400':
+          $ref: '#/components/responses/TronAtBlockBadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+      security:
+        - ApiKeyAuth: []
+
   /tron/{netType}/tokens:
     get:
       tags: [Tron]
@@ -2342,6 +2955,26 @@ paths:
         События возвращаются в порядке убывания (`block_number`, `tx_index`,
         `log_index`). Для событий одной транзакции, у которых `log_index`
         отсутствует, порядок задаётся полем `id`.
+
+        ## Границы временем блока
+
+        Границы диапазона можно задать не только высотами (`from_block`,
+        `to_block`), но и временем блока: `from_timestamp` — аналог
+        `from_block`, `to_timestamp` — аналог `to_block` (UTC, RFC 3339).
+        Каждый timestamp транслируется в ближайший блок сверху — блок с
+        минимальным `timestamp >= timestamp` по временам блоков в индексе:
+        `from_timestamp` даёт `block_number >=` высоты этого блока,
+        `to_timestamp` — `block_number <=` высоты этого блока.
+
+        - `from_block` и `from_timestamp` взаимоисключающие, как и `to_block` и
+          `to_timestamp`: одновременно оба — `400 INVALID_BLOCK`;
+        - timestamp не в формате RFC 3339 — `400 INVALID_BLOCK`;
+        - timestamp раньше первого проиндексированного блока или позже головы
+          индексера (`snapshot_height`) — `400 BLOCK_NOT_FOUND`;
+        - транслированная нижняя граница больше верхней — `400 INVALID_BLOCK`.
+
+        Одна граница может быть задана высотой, а другая — временем:
+        например, `from_block=68900000&to_timestamp=2026-11-27T06:55:23Z`.
       parameters:
         - $ref: '#/components/parameters/TronNetType'
         - $ref: '#/components/parameters/TronAddress'
@@ -2350,6 +2983,8 @@ paths:
         - $ref: '#/components/parameters/TronEventType'
         - $ref: '#/components/parameters/TronFromBlock'
         - $ref: '#/components/parameters/TronToBlock'
+        - $ref: '#/components/parameters/TronFromTimestamp'
+        - $ref: '#/components/parameters/TronToTimestamp'
       responses:
         '200':
           description: Страница событий. Пустой `data` — у адреса нет событий.
@@ -2616,6 +3251,49 @@ components:
       name: X-API-Key
 
   parameters:
+    AtBlockNumber:
+      name: blockNumber
+      in: query
+      required: false
+      description: |
+        Высота блока, на которой нужно получить срез данных.
+
+        Для каждого значения (нативный баланс, каждая цель заморозки, каждый
+        токен) берётся последний блок не выше указанного, в котором это
+        значение изменялось на адресе; если изменений не было — нулевое
+        значение и `block: null` (код `200`, не `404`).
+
+        Взаимоисключающий с `block_timestamp`: нужен ровно один из двух
+        параметров. Оба сразу или ни одного — `400 INVALID_BLOCK`. Значение
+        выше головы индексера — `400 BLOCK_NOT_FOUND`; нечисловое или
+        отрицательное — `400 INVALID_BLOCK`.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+      example: 21000000
+
+    AtBlockTimestamp:
+      name: block_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `blockNumber`: блок задаётся не
+        высотой, а временем блока.
+
+        Сервер транслирует `block_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= block_timestamp` по временам блоков в
+        индексе, — и считает срез на полученной высоте.
+
+        Взаимоисключающий с `blockNumber`: нужен ровно один из двух параметров.
+        Оба сразу или ни одного — `400 INVALID_BLOCK`. Строка не в формате
+        RFC 3339 — `400 INVALID_BLOCK`; раньше первого проиндексированного
+        блока или позже головы индексера — `400 BLOCK_NOT_FOUND`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T06:55:23Z'
+
     EthNetType:
       name: netType
       in: path
@@ -2662,7 +3340,9 @@ components:
       name: address
       in: path
       required: true
-      description: EVM-адрес (20 байт, hex с префиксом `0x`). Регистр не важен.
+      description: |
+        EVM-адрес (20 байт, hex с префиксом `0x`). Регистр не важен,
+        контрольная сумма EIP-55 не проверяется.
       schema:
         type: string
         pattern: '^0x[a-fA-F0-9]{40}$'
@@ -2699,33 +3379,13 @@ components:
         default: true
       example: false
 
-    EthBlockHash:
-      name: blockHash
-      in: path
-      required: true
-      description: |
-        Хеш блока, на котором нужно получить балансы (обязательный параметр
-        пути): `0x` + 64 hex-символа.
-
-        По хешу определяется высота блока, и для каждого актива берётся
-        последний блок не выше этой высоты, в котором актив изменялся на
-        адресе. Если актив не менялся ни в одном проиндексированном блоке не
-        выше указанного, возвращается нулевой баланс и `block: null`.
-
-        Блок не найден в индексе — `400 BLOCK_NOT_FOUND`; строка не по формату
-        хеша — `400 INVALID_BLOCK`.
-      schema:
-        type: string
-        pattern: '^0x[a-fA-F0-9]{64}$'
-      example: '0x9f2c1e5a7b3d4c8e6f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e'
-
     EthRequestId:
       name: requestId
       in: path
       required: true
       description: |
         Идентификатор запроса, полученный от
-        `POST /eth/{netType}/balances/at/{blockHash}` (UUID, `8-4-4-4-12` hex).
+        `POST /eth/{netType}/balances/at` (UUID, `8-4-4-4-12` hex).
       schema:
         type: string
         format: uuid
@@ -2734,10 +3394,9 @@ components:
     BtcBlockHeight:
       name: blockNumber
       in: query
-      required: true
+      required: false
       description: |
-        Высота блока, на которой нужно получить баланс адреса (обязательный
-        параметр).
+        Высота блока, на которой нужно получить баланс адреса.
 
         Возвращается баланс на последнем блоке не выше указанного, в котором
         адрес встречается среди входов или выходов транзакции: если у адреса
@@ -2753,11 +3412,42 @@ components:
         Значение выше головы индексера (`indexerHead.number`) отклоняется с
         `400 BLOCK_NOT_FOUND`; нечисловое или отрицательное — `400
         INVALID_BLOCK_NUMBER`.
+
+        Блок можно задать вместо высоты временем блока — параметром
+        `block_timestamp`. Указывать оба параметра одновременно нельзя:
+        `blockNumber` вместе с `block_timestamp` — `400 INVALID_BLOCK`.
+        Не передан ни один из них — также `400 INVALID_BLOCK`.
       schema:
         type: integer
         format: int64
         minimum: 0
       example: 872300
+
+    BtcBlockTimestamp:
+      name: block_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `blockNumber`: вместо высоты блок
+        задаётся временем блока.
+
+        Сервер транслирует `block_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= block_timestamp` (по временам блоков в
+        индексе). Дальше баланс считается ровно так же, как для полученной
+        высоты: последний блок не выше неё, в котором адрес встречается среди
+        входов или выходов.
+
+        Взаимоисключающие параметры: `block_timestamp` нельзя передавать
+        одновременно с `blockNumber` — `400 INVALID_BLOCK`. Нужно указать ровно
+        один из двух параметров; если не передан ни один — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK_NUMBER`.
+        `block_timestamp` раньше первого проиндексированного блока или позже
+        головы индексера (`indexerHead`) — `400 BLOCK_NOT_FOUND`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T06:51:12Z'
 
     EthAsset:
       name: asset
@@ -2894,7 +3584,8 @@ components:
         Размер страницы. По умолчанию — `100`, максимум — `500`. Большее
         значение отклоняется (`400 INVALID_LIMIT`): сервер возвращает не
         больше 500 событий за страницу. Курсор помнит размер страницы, поэтому
-        при переходе на следующую страницу передавайте тот же `limit`.
+        при переходе на следующую страницу передавайте тот же `limit` или не
+        передавайте его вовсе: тогда размер берётся из курсора.
         Допустимый диапазон — `1…500`.
       schema:
         type: integer
@@ -2951,10 +3642,10 @@ components:
         — в ответ попадут события любого из перечисленных типов.
 
         Без параметра возвращаются все поддерживаемые типы — это режим по
-        умолчанию: клиент получает все ERC-20 события адреса в одном запросе и
+        умолчанию: клиент получает все события адреса в одном запросе и
         сам решает, что показывать.
 
-        Допустимые значения — только события ERC-20:
+        События ERC-20:
 
         - `token_transfer` — перевод токена;
         - `deposit` — эмиссия токена на адрес;
@@ -2963,9 +3654,14 @@ components:
         Изменения allowance (`approval`) не индексируются: баланс они не меняют,
         поэтому в фильтре недопустимы и в ответе не встречаются.
 
-        События нативной монеты (`native_transfer`, `native_fee`,
-        `native_internal`, `native_reward` и прочие) не индексируются, поэтому
-        в фильтре недопустимы и в ответе не встречаются.
+        Изменения баланса ETH:
+
+        - `native_transfer` — перевод `value` транзакции;
+        - `native_internal` — внутренний перевод при исполнении контракта;
+        - `native_fee` — комиссия за транзакцию;
+        - `native_reward` — награда получателю комиссий блока;
+        - `native_withdrawal` — вывод стейка валидатора;
+        - `native_protocol` — прочие системные изменения.
 
         Курсор фиксирует набор типов: смена фильтра при переходе на следующую
         страницу — `400 INVALID_CURSOR`. Неизвестное значение —
@@ -2976,7 +3672,16 @@ components:
         type: array
         items:
           type: string
-          enum: [token_transfer, deposit, withdrawal]
+          enum:
+            - token_transfer
+            - deposit
+            - withdrawal
+            - native_transfer
+            - native_internal
+            - native_fee
+            - native_reward
+            - native_withdrawal
+            - native_protocol
       example: [token_transfer, deposit]
 
     TronEventType:
@@ -3036,6 +3741,10 @@ components:
       description: |
         Включительная нижняя граница: возвращаются события с
         `block_number >= from_block`.
+
+        Нижнюю границу можно задать и временем блока — параметром
+        `from_timestamp`. Указывать оба параметра одновременно нельзя:
+        `from_block` вместе с `from_timestamp` — `400 INVALID_BLOCK`.
       schema:
         type: integer
         minimum: 0
@@ -3051,10 +3760,61 @@ components:
 
         Если `from_block > to_block`, возвращается `400 RANGE_TOO_WIDE`
         (проверяется порядок границ, а не ширина диапазона).
+
+        Верхнюю границу можно задать и временем блока — параметром
+        `to_timestamp`. Указывать оба параметра одновременно нельзя:
+        `to_block` вместе с `to_timestamp` — `400 INVALID_BLOCK`.
       schema:
         type: integer
         minimum: 0
       example: 21000000
+
+    SrcFromTimestamp:
+      name: from_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `from_block`: нижняя граница
+        диапазона задаётся временем блока, а не высотой.
+
+        Сервер транслирует `from_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= from_timestamp` (по временам блоков в
+        индексе), и возвращает события с `block_number >=` высоты этого блока.
+
+        Взаимоисключающие параметры: `from_timestamp` нельзя передавать
+        одновременно с `from_block` — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK`. `from_timestamp`
+        раньше первого проиндексированного блока или позже головы индексера
+        (`snapshot_height`) — `400 BLOCK_NOT_FOUND`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T00:00:00Z'
+
+    SrcToTimestamp:
+      name: to_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `to_block`: верхняя граница
+        диапазона задаётся временем блока, а не высотой.
+
+        Сервер транслирует `to_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= to_timestamp` (по временам блоков в
+        индексе), и возвращает события с `block_number <=` высоты этого блока.
+
+        Взаимоисключающие параметры: `to_timestamp` нельзя передавать
+        одновременно с `to_block` — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK`. `to_timestamp`
+        раньше первого проиндексированного блока или позже головы индексера
+        (`snapshot_height`) — `400 BLOCK_NOT_FOUND`. Если транслированная нижняя
+        граница больше верхней, возвращается `400 RANGE_TOO_WIDE`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T06:55:23Z'
 
     BtcAddress:
       name: address
@@ -3085,6 +3845,95 @@ components:
         pattern: '^[a-fA-F0-9]{64}$'
         example: '9c1e3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e1b2d4f6a8c0e'
 
+    BtcFromBlock:
+      name: from_block
+      in: query
+      required: false
+      description: |
+        Включительная нижняя граница диапазона: возвращаются транзакции с
+        `status.blockHeight >= from_block`. Без параметра — от первого
+        проиндексированного блока.
+
+        Нижнюю границу можно задать и временем блока — параметром
+        `from_timestamp`. Указывать оба параметра одновременно нельзя:
+        `from_block` вместе с `from_timestamp` — `400 INVALID_BLOCK`.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+      example: 872300
+
+    BtcToBlock:
+      name: to_block
+      in: query
+      required: false
+      description: |
+        Включительная верхняя граница диапазона: возвращаются транзакции с
+        `status.blockHeight <= to_block`. Без параметра — до головы индексера
+        (`snapshot_height`).
+
+        Если `from_block > to_block`, возвращается `400 INVALID_BLOCK`.
+
+        Верхнюю границу можно задать и временем блока — параметром
+        `to_timestamp`. Указывать оба параметра одновременно нельзя:
+        `to_block` вместе с `to_timestamp` — `400 INVALID_BLOCK`.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+      example: 872341
+
+    BtcFromTimestamp:
+      name: from_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `from_block`: нижняя граница
+        диапазона задаётся временем блока, а не высотой.
+
+        Сервер транслирует `from_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= from_timestamp` (по временам блоков в
+        индексе), и возвращает транзакции с `status.blockHeight >=` высоты
+        этого блока.
+
+        Взаимоисключающие параметры: `from_timestamp` нельзя передавать
+        одновременно с `from_block` — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK_NUMBER`.
+        `from_timestamp` раньше первого проиндексированного блока или позже
+        головы индексера (`snapshot_height`) — `400 BLOCK_NOT_FOUND`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T06:51:12Z'
+
+    BtcToTimestamp:
+      name: to_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `to_block`: верхняя граница
+        диапазона задаётся временем блока, а не высотой. Если не передан ни
+        `to_timestamp`, ни `to_block`, верхняя граница — голова индексера
+        (`snapshot_height`).
+
+        Сервер транслирует `to_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= to_timestamp` (по временам блоков в
+        индексе), и возвращает транзакции с `status.blockHeight <=` высоты
+        этого блока.
+
+        Взаимоисключающие параметры: `to_timestamp` нельзя передавать
+        одновременно с `to_block` — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK_NUMBER`.
+        `to_timestamp` раньше первого проиндексированного блока или позже
+        головы индексера (`snapshot_height`) — `400 BLOCK_NOT_FOUND`. Если
+        транслированная нижняя граница больше верхней — `400 INVALID_BLOCK`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T06:58:41Z'
+
     BtcCursor:
       name: cursor
       in: query
@@ -3106,6 +3955,10 @@ components:
         Если транзакции с таким `txid` нет среди транзакций адреса (опечатка,
         чужой адрес, транзакция удалена при реорге), возвращается
         `400 INVALID_CURSOR`.
+
+        Курсор фиксирует фильтры исходного запроса: если передать его с другим
+        диапазоном (`from_block`/`to_block` или их timestamp-аналоги) или для
+        другого адреса, сервер ответит `400 INVALID_CURSOR`.
       schema:
         type: string
         pattern: '^[a-fA-F0-9]{64}$'
@@ -3186,6 +4039,10 @@ components:
       description: |
         Включительная нижняя граница: возвращаются события с
         `block_number >= from_block`.
+
+        Нижнюю границу можно задать и временем блока — параметром
+        `from_timestamp`. Указывать оба параметра одновременно нельзя:
+        `from_block` вместе с `from_timestamp` — `400 INVALID_BLOCK`.
       schema:
         type: integer
         format: int64
@@ -3201,16 +4058,69 @@ components:
         `block_number <= to_block`. По умолчанию — самый свежий блок индексера.
 
         Если `from_block > to_block`, возвращается `400 INVALID_BLOCK`.
+
+        Верхнюю границу можно задать и временем блока — параметром
+        `to_timestamp`. Указывать оба параметра одновременно нельзя:
+        `to_block` вместе с `to_timestamp` — `400 INVALID_BLOCK`.
       schema:
         type: integer
         format: int64
         minimum: 0
       example: 68901245
 
+    TronFromTimestamp:
+      name: from_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `from_block`: нижняя граница
+        диапазона задаётся временем блока, а не высотой.
+
+        Сервер транслирует `from_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= from_timestamp` (по временам блоков в
+        индексе), и возвращает события с `block_number >=` высоты этого блока.
+
+        Взаимоисключающие параметры: `from_timestamp` нельзя передавать
+        одновременно с `from_block` — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK`. `from_timestamp`
+        раньше первого проиндексированного блока или позже головы индексера
+        (`snapshot_height`) — `400 BLOCK_NOT_FOUND`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T00:00:00Z'
+
+    TronToTimestamp:
+      name: to_timestamp
+      in: query
+      required: false
+      description: |
+        Время блока (UTC, RFC 3339), аналог `to_block`: верхняя граница
+        диапазона задаётся временем блока, а не высотой. Если не передан ни
+        `to_timestamp`, ни `to_block`, верхняя граница — самый свежий блок
+        индексера.
+
+        Сервер транслирует `to_timestamp` в ближайший блок сверху — блок с
+        минимальным `timestamp >= to_timestamp` (по временам блоков в
+        индексе), и возвращает события с `block_number <=` высоты этого блока.
+
+        Взаимоисключающие параметры: `to_timestamp` нельзя передавать
+        одновременно с `to_block` — `400 INVALID_BLOCK`.
+
+        Строка не в формате RFC 3339 — `400 INVALID_BLOCK`. `to_timestamp`
+        раньше первого проиндексированного блока или позже головы индексера
+        (`snapshot_height`) — `400 BLOCK_NOT_FOUND`. Если транслированная нижняя
+        граница больше верхней, возвращается `400 INVALID_BLOCK`.
+      schema:
+        type: string
+        format: date-time
+      example: '2026-11-27T06:55:23Z'
+
   schemas:
     EthBalancesResponse:
       type: object
-      required: [address, tokens, indexerHead]
+      required: [address, native, tokens, indexerHead]
       additionalProperties: false
       properties:
         address:
@@ -3240,7 +4150,8 @@ components:
             Не зависит от балансов — это опорная точка, чтобы клиент увидел
             отставание от головы сети. Ранее возвращался в заголовке
             `X-Indexer-Head`.
-          $ref: '#/components/schemas/EthBlockRef'
+          allOf:
+            - $ref: '#/components/schemas/EthBlockRef'
 
     EthBalancesBatchRequest:
       type: object
@@ -3249,15 +4160,44 @@ components:
       description: |
         Запрос балансов по списку адресов. Поля — как у одиночной ручки:
         `addresses` — список адресов, `assets` — набор запрошенных активов.
+
+        Блок среза задаётся ровно одним из двух полей — `blockNumber` или
+        `block_timestamp` (взаимоисключающие). Оба сразу или ни одного —
+        `400 INVALID_BLOCK`.
+      oneOf:
+        - required: [blockNumber]
+        - required: [block_timestamp]
       properties:
+        blockNumber:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Высота блока, на которой нужно получить балансы. Взаимоисключающее с
+            `block_timestamp`: нужен ровно один из двух. Нечисловое или
+            отрицательное значение — `400 INVALID_BLOCK`; выше головы индексера
+            (`indexerHead.number`) — `400 BLOCK_NOT_FOUND`.
+          example: 21000000
+        block_timestamp:
+          type: string
+          format: date-time
+          description: |
+            Время блока (UTC, RFC 3339), аналог `blockNumber`: сервер транслирует
+            его в ближайший блок сверху — блок с минимальным
+            `timestamp >= block_timestamp` по временам блоков в индексе, — и
+            считает срез на полученной высоте. Взаимоисключающее с `blockNumber`:
+            нужен ровно один из двух. Не по формату — `400 INVALID_BLOCK`;
+            раньше первого проиндексированного блока или позже головы индексера —
+            `400 BLOCK_NOT_FOUND`.
+          example: '2026-11-27T06:55:23Z'
         addresses:
           type: array
           minItems: 1
           maxItems: 1000
           description: |
             EVM-адреса (20 байт, hex с префиксом `0x`), регистр не важен.
-            Дубликаты схлопываются в порядке первого вхождения. Больше 1000 —
-            `400 INVALID_LIMIT`.
+            Дубликаты схлопываются в порядке первого вхождения. Больше 1000
+            (до схлопывания) — `400 INVALID_LIMIT`.
           items:
             type: string
             pattern: '^0x[a-fA-F0-9]{40}$'
@@ -3278,7 +4218,7 @@ components:
 
     EthAddressBalance:
       type: object
-      required: [address, tokens]
+      required: [address, native, tokens]
       additionalProperties: false
       description: Балансы одного адреса — тот же объект, что в одиночной ручке, без `indexerHead`.
       properties:
@@ -3334,11 +4274,11 @@ components:
           pattern: '^0x[a-fA-F0-9]{64}$'
           description: |
             Хеш блока, для которого был создан запрос (тот же, что передан в
-            `POST /eth/{netType}/balances/at/{blockHash}`).
+            `POST /eth/{netType}/balances/at`).
 
     EthBalancesBatchResult:
       type: object
-      required: [requestId, status, blockHash, data, indexerHead]
+      required: [requestId, status, blockHash, block, data, indexerHead]
       additionalProperties: false
       description: |
         Готовый результат расчёта балансов — ответ `200` на опрос результата.
@@ -3356,7 +4296,13 @@ components:
           pattern: '^0x[a-fA-F0-9]{64}$'
           description: |
             Хеш блока, для которого был создан запрос (тот же, что передан в
-            `POST /eth/{netType}/balances/at/{blockHash}`).
+            `POST /eth/{netType}/balances/at`).
+        block:
+          description: |
+            Блок среза. `isFinalized` — финализирован ли срез на момент
+            расчёта.
+          allOf:
+            - $ref: '#/components/schemas/EthBlockRef'
         data:
           type: array
           description: |
@@ -3369,7 +4315,30 @@ components:
           description: |
             Состояние индексера на момент выполнения запроса: самый свежий
             обработанный блок. Общее для всех адресов ответа.
-          $ref: '#/components/schemas/EthBlockRef'
+          allOf:
+            - $ref: '#/components/schemas/EthBlockRef'
+
+    EthBalancesBatchResultFailed:
+      type: object
+      required: [requestId, status, blockHash, error]
+      additionalProperties: false
+      description: |
+        Расчёт завершился ошибкой — ответ `409` на опрос результата.
+      properties:
+        requestId:
+          type: string
+          format: uuid
+          description: Идентификатор запроса.
+        status:
+          type: string
+          enum: [failed]
+          description: Расчёт завершился ошибкой.
+        blockHash:
+          type: string
+          pattern: '^0x[a-fA-F0-9]{64}$'
+          description: Хеш блока, для которого был создан запрос.
+        error:
+          $ref: '#/components/schemas/EthErrorBody'
 
     EthBlockRef:
       type: object
@@ -3412,9 +4381,31 @@ components:
           description: Время блока в UTC (RFC 3339).
           example: '2026-11-27T06:55:23Z'
 
+    EthBalanceBlock:
+      type: object
+      nullable: true
+      required: [isFinalized, number, hash, timestamp]
+      additionalProperties: false
+      description: |
+        Блок последнего изменения баланса. Поля — как у `EthBlockRef`; отдельная
+        схема нужна, потому что здесь допустим `null`.
+      properties:
+        isFinalized:
+          type: boolean
+        number:
+          type: integer
+          format: int64
+          minimum: 0
+        hash:
+          type: string
+          pattern: '^0x[a-fA-F0-9]{64}$'
+        timestamp:
+          type: string
+          format: date-time
+
     EthIndexerState:
       type: object
-      required: [chain, head, finalizedHead]
+      required: [chain, nativeStartBlock, head, finalizedHead]
       additionalProperties: false
       description: |
         Состояние индексера сети Ethereum на момент ответа.
@@ -3424,6 +4415,14 @@ components:
           enum: [eth]
           description: Сеть. Константа `eth`.
           example: eth
+        nativeStartBlock:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Стартовый блок индексации ETH. Балансы ETH доступны начиная с него,
+            события ETH — со следующего блока. На токены не влияет.
+          example: 20000000
         head:
           description: |
             Последний блок, обработанный индексером, — верхняя граница
@@ -3433,19 +4432,20 @@ components:
         finalizedHead:
           description: |
             Самый свежий финализированный блок — граница данных, устойчивых к
-            реоргу. Если индексация ещё не дошла до финализированной высоты,
-            значение отстаёт от `head`.
+            реоргу. Если индексация ещё не дошла до финализированной высоты
+            сети, совпадает с `head`.
           allOf:
             - $ref: '#/components/schemas/EthBlockRef'
 
     EthNativeBalance:
       type: object
+      nullable: true
       required: [symbol, decimals, raw, formatted, block]
       additionalProperties: false
       properties:
         symbol:
           type: string
-          description: Символ нативного актива сети (например, `ETH`, `BNB`).
+          description: Символ нативного актива сети (`ETH`).
           example: ETH
         decimals:
           type: integer
@@ -3463,20 +4463,21 @@ components:
           example: '1000000000000000000'
         formatted:
           type: string
-          pattern: '^-?[0-9]+(\.[0-9]+)?$'
+          pattern: '^[0-9]+(\.[0-9]+)?$'
           description: |
             Человекочитаемое значение, вычисленное сервером как `raw / 10^decimals`
-            без потери точности. Формат — десятичная строка. Может содержать
-            завершающий `.0`.
+            без потери точности. Формат — десятичная строка: дробная часть есть
+            всегда, лишние нули справа отброшены (`5.0`, `0.5`, `0.0`).
           example: '1.0'
         block:
           description: |
             Блок, в котором нативный баланс адреса последний раз изменялся.
-            `null`, если у адреса не было ни одного изменения нативного баланса
-            (баланс всегда равен нулю). Финализированность блока — в поле `isFinalized` этого объекта.
+            Если после стартового блока изменений не было, а баланс на нём
+            ненулевой, — стартовый блок. `null`, если баланс на стартовом блоке
+            нулевой и подходящих изменений после него нет. Финализированность блока — в поле `isFinalized` этого объекта.
           nullable: true
           allOf:
-            - $ref: '#/components/schemas/EthBlockRef'
+            - $ref: '#/components/schemas/EthBalanceBlock'
     EthTokenBalance:
       type: object
       required: [contractAddress, symbol, decimals, raw, formatted, block]
@@ -3488,30 +4489,23 @@ components:
           description: Адрес контракта ERC-20 (checksum-формат).
         symbol:
           type: string
-          nullable: true
-          description: |
-            Символ токена из метаданных контракта. `null`, если метаданные
-            недоступны или не были проиндексированы.
+          description: Символ токена из списка `GET /eth/{netType}/tokens`.
         decimals:
           type: integer
           format: int32
           minimum: 0
           maximum: 255
-          nullable: true
-          description: |
-            Показатель степени из `decimals()` контракта. `null`, если неизвестен;
-            в этом случае `formatted` также `null`.
+          description: Показатель степени из `decimals()` контракта (не множитель).
         raw:
           type: string
           pattern: '^[0-9]+$'
           description: Баланс в минимальных единицах токена (десятичная строка).
         formatted:
           type: string
-          pattern: '^-?[0-9]+(\.[0-9]+)?$'
-          nullable: true
+          pattern: '^[0-9]+(\.[0-9]+)?$'
           description: |
-            `raw / 10^decimals` как десятичная строка, или `null`, если `decimals`
-            неизвестен.
+            `raw / 10^decimals` как десятичная строка. Формат — как у нативного
+            баланса.
         block:
           description: |
             Блок, в котором баланс этого токена у адреса последний раз изменялся
@@ -3519,7 +4513,7 @@ components:
             на адресе. Финализированность блока — в поле `isFinalized` этого объекта.
           nullable: true
           allOf:
-            - $ref: '#/components/schemas/EthBlockRef'
+            - $ref: '#/components/schemas/EthBalanceBlock'
 
     EthTokensResponse:
       type: object
@@ -3549,10 +4543,7 @@ components:
           example: USDC
         name:
           type: string
-          nullable: true
-          description: |
-            Название токена из метаданных контракта. `null`, если метаданные
-            недоступны.
+          description: Название токена из метаданных контракта.
           example: USD Coin
         decimals:
           type: integer
@@ -3565,7 +4556,6 @@ components:
     EthSnapshotMeta:
       type: object
       required: [snapshot_height, finalized_height]
-      additionalProperties: false
       properties:
         snapshot_height:
           type: integer
@@ -3586,6 +4576,7 @@ components:
 
     EthEventToken:
       type: object
+      nullable: true
       required: [id, address, symbol, name, decimals]
       additionalProperties: false
       properties:
@@ -3627,46 +4618,77 @@ components:
         - block_time
         - token
         - amount
-        - direction
       additionalProperties: false
       description: |
-        Одно событие ERC-20, относящееся к адресу. Только события токенов:
-        изменения баланса нативной монеты не индексируются и в события не
-        попадают.
+        Одно изменение баланса: событие ERC-20 либо изменение баланса нативной
+        монеты (ETH). Набор заполненных полей зависит от `event_type`.
       properties:
         id:
           type: integer
           format: int64
           description: |
-            Внутренний идентификатор события в индексе. Уникален и стабилен, но
-            не является частью блокчейн-данных — для сверки с нодой используйте
-            (`block_number`, `tx_index`, `log_index`).
+            Внутренний идентификатор события в индексе. Уникален в пределах
+            `netType`; внутри блока возрастает в порядке исполнения. Не является
+            частью блокчейн-данных: после реорга событие, попавшее в другой блок,
+            получает новый `id`. Для сверки с нодой используйте (`block_number`,
+            `tx_index`, `log_index`).
           example: 981234
         event_type:
           type: string
-          enum: [token_transfer, deposit, withdrawal]
+          enum:
+            - token_transfer
+            - deposit
+            - withdrawal
+            - native_transfer
+            - native_internal
+            - native_fee
+            - native_reward
+            - native_withdrawal
+            - native_protocol
           description: |
-            Тип события ERC-20. Набор покрывает все события токенов, которые
-            относятся к адресу:
+            Тип события. Набор покрывает все источники изменения баланса.
 
-            - `token_transfer` — перевод токена;
-            - `deposit` — эмиссия токена на адрес (mint, пополнение);
-            - `withdrawal` — сжигание токена с адреса (burn, вывод).
+            События ERC-20 (заполнены `token` и `log_index`):
 
-            Изменения allowance (`approve`, `increaseAllowance`,
-            `decreaseAllowance`) в историю не попадают: баланс они не меняют.
+            - `token_transfer` — перевод токена: `Transfer` между ненулевыми
+              адресами;
+            - `deposit` — эмиссия токена на адрес: `Transfer` с нулевого адреса,
+              а у USDT также `Issue` (получатель — владелец контракта);
+            - `withdrawal` — сжигание токена с адреса: `Transfer` на нулевой
+              адрес, а у USDT также `Redeem` (владелец контракта) и
+              `DestroyedBlackFunds` (заблокированный адрес).
 
-            Изменения баланса нативной монеты (ETH) сюда не входят: их
-            индексация не запланирована. Поэтому `token` и `log_index` у каждого
-            события заполнены, а восстановить полный баланс ETH по истории
-            нельзя — для этого есть отдельный метод балансов.
+            События `Mint` и `Burn`, которые контракт шлёт вместе с `Transfer`,
+            отдельно не учитываются. Изменения allowance (`approve`,
+            `increaseAllowance`, `decreaseAllowance`) в историю не попадают:
+            баланс они не меняют.
+
+            Изменения баланса ETH (`token: null`, `log_index: null`, `amount` —
+            в wei):
+
+            - `native_transfer` — перевод `value` успешной транзакции, включая
+              передачу `value` создаваемому контракту;
+            - `native_internal` — перевод внутри исполнения контракта (`CALL`,
+              `CREATE`, `CREATE2`, `SELFDESTRUCT`), который не был откачен;
+            - `native_fee` — полная комиссия отправителя: газ по
+              `effectiveGasPrice` и blob-газ. Списывается и у неуспешной
+              транзакции. Сжигаемая часть отдельным событием не выделяется;
+            - `native_reward` — награда получателю комиссий блока: сумма
+              приоритетных комиссий, одно событие на блок. До перехода на
+              Proof-of-Stake — также награды за блок и ommer-блоки;
+            - `native_withdrawal` — вывод стейка с уровня консенсуса (EIP-4895).
+              Не путать с `withdrawal` — сжиганием токена;
+            - `native_protocol` — прочие системные изменения: начальное
+              распределение, DAO-форк, уничтожение ETH при `SELFDESTRUCT`.
           example: token_transfer
         tx_hash:
           type: string
           pattern: '^0x[a-fA-F0-9]{64}$'
           description: |
-            Хеш транзакции, породившей событие. Событие ERC-20 без транзакции
-            не существует.
+            Хеш транзакции, породившей событие. Есть у всех событий ERC-20, у
+            `native_transfer`, `native_internal` и `native_fee`. Отсутствует у
+            `native_reward` и `native_withdrawal`, а у `native_protocol` есть
+            только при уничтожении ETH в `SELFDESTRUCT`.
         block_number:
           type: integer
           format: int64
@@ -3678,15 +4700,16 @@ components:
           format: int32
           minimum: 0
           description: |
-            Позиция транзакции в блоке.
+            Позиция транзакции в блоке. Отсутствует вместе с `tx_hash`.
           example: 12
         log_index:
           type: integer
           format: int32
           minimum: 0
+          nullable: true
           description: |
-            Позиция лога в блоке. Вместе с `tx_index` однозначно идентифицирует
-            событие внутри блока.
+            Позиция лога в блоке: однозначно идентифицирует событие ERC-20 внутри
+            блока. `null` у всех нативных событий.
           example: 34
         block_time:
           type: string
@@ -3694,15 +4717,17 @@ components:
           description: Время блока (UTC, RFC 3339).
           example: '2026-11-27T06:55:23Z'
         token:
-          description: Токен ERC-20, к которому относится событие.
+          description: |
+            Токен ERC-20, к которому относится событие. `null` у нативных событий.
+          nullable: true
           allOf:
             - $ref: '#/components/schemas/EthEventToken'
         amount:
           type: string
           pattern: '^[0-9]+$'
           description: |
-            Сумма перевода в минимальных единицах токена (десятичная строка).
-            Всегда неотрицательная: знак задаётся полем `direction`.
+            Сумма в минимальных единицах токена, для нативных событий — в wei
+            (десятичная строка). Всегда неотрицательная.
           example: '5000000'
         direction:
           type: string
@@ -3710,22 +4735,28 @@ components:
           description: |
             Влияние события на баланс запрошенного адреса.
 
-            `incoming` — баланс токена вырос, `outgoing` — уменьшился, `self` —
-            адрес одновременно отправитель и получатель, итоговое значение не
-            меняется.
+            `incoming` — баланс вырос, `outgoing` — уменьшился, `self` — адрес
+            одновременно отправитель и получатель, итоговое значение не меняется.
+
+            Всегда заполнено в `/eth/{netType}/addresses/{address}/transactions`.
+            Отсутствует в `/eth/{netType}/transactions/{hash}`: там нет
+            запрошенного адреса.
           example: outgoing
         from_address:
           type: string
           pattern: '^0x[a-fA-F0-9]{40}$'
           description: |
             Адрес списания. У `withdrawal` — адрес сжигания. У `deposit`
-            отсутствует: эмиссия не имеет отправителя.
+            отсутствует: эмиссия не имеет отправителя. Также отсутствует у
+            `native_reward`, `native_withdrawal` и у `native_protocol`, если
+            баланс вырос.
         to_address:
           type: string
           pattern: '^0x[a-fA-F0-9]{40}$'
           description: |
             Адрес зачисления. У `deposit` — получатель эмиссии. У `withdrawal`
-            отсутствует: сжигание не имеет получателя.
+            отсутствует: сжигание не имеет получателя. Также отсутствует у
+            `native_fee` и у `native_protocol`, если баланс уменьшился.
 
     EthEventListResponse:
       allOf:
@@ -3737,8 +4768,8 @@ components:
               type: array
               description: |
                 События текущей страницы, от новых к старым. Порядок —
-                `block_number` по убыванию, внутри блока — `tx_index` и
-                `log_index` по убыванию.
+                `block_number` по убыванию, внутри блока — сначала события вне
+                транзакций, затем `tx_index` и `id` по убыванию.
               items:
                 $ref: '#/components/schemas/EthEvent'
             next_cursor:
@@ -3772,7 +4803,7 @@ components:
           format: int32
           minimum: 0
           description: |
-            Количество событий ERC-20 транзакции (равно длине `events`).
+            Количество событий транзакции (равно длине `events`).
           example: 1
         transfers_count:
           type: integer
@@ -3785,9 +4816,9 @@ components:
         events:
           type: array
           description: |
-            События ERC-20, порождённые этой транзакцией, в порядке исполнения —
-            по возрастанию `log_index`. Нативные события не индексируются и
-            сюда не попадают: у транзакции без ERC-20 событий массив пуст.
+            События ERC-20 и изменения баланса ETH, порождённые этой транзакцией,
+            по возрастанию `id`, то есть в порядке исполнения; `native_fee` —
+            последним.
           items:
             $ref: '#/components/schemas/EthEvent'
 
@@ -3809,45 +4840,6 @@ components:
             error:
               $ref: '#/components/schemas/EthErrorBody'
 
-    ErrorResponse:
-      type: object
-      required: [code, message]
-      additionalProperties: false
-      description: |
-        Плоский конверт ошибки: `code` и `message` в корне ответа.
-      properties:
-        code:
-          type: string
-          description: Машиночитаемый код ошибки индексера.
-          enum:
-            - INVALID_ADDRESS
-            - UNSUPPORTED_MEDIA_TYPE
-            - INVALID_BLOCK
-            - INVALID_BODY
-            - INVALID_ASSET
-            - MISSING_ASSET
-            - INVALID_LIMIT
-            - INVALID_CURSOR
-            - INVALID_EVENT_TYPE
-            - RANGE_TOO_WIDE
-            - INVALID_TRANSACTION_HASH
-            - INVALID_REQUEST_ID
-            - NOT_FOUND
-            - BLOCK_NOT_FOUND
-            - RATE_LIMITED
-            - INDEXER_UNAVAILABLE
-            - INTERNAL_ERROR
-          example: NOT_FOUND
-        message:
-          type: string
-          description: Человекочитаемое описание (не предназначено для парсинга).
-        details:
-          type: object
-          additionalProperties: true
-          description: |
-            Дополнительный контекст (например, `{ "address": "..." }`).
-            Структура зависит от кода ошибки.
-
     EthErrorBody:
       type: object
       required: [code, message]
@@ -3857,6 +4849,8 @@ components:
           type: string
           description: Машиночитаемый код ошибки индексера.
           enum:
+            - UNAUTHORIZED
+            - INVALID_NET_TYPE
             - INVALID_ADDRESS
             - UNSUPPORTED_MEDIA_TYPE
             - INVALID_BLOCK
@@ -3871,6 +4865,7 @@ components:
             - INVALID_REQUEST_ID
             - NOT_FOUND
             - BLOCK_NOT_FOUND
+            - BLOCK_BEFORE_INDEX_START
             - RATE_LIMITED
             - INDEXER_UNAVAILABLE
             - INTERNAL_ERROR
@@ -5037,7 +6032,40 @@ components:
           required: [error]
           properties:
             error:
-              $ref: '#/components/schemas/TronError'
+              $ref: '#/components/schemas/TronErrorBody'
+
+    TronErrorBody:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          description: Машиночитаемый код ошибки.
+          enum:
+            - INVALID_ADDRESS
+            - INVALID_BLOCK
+            - BLOCK_NOT_FOUND
+            - INVALID_ASSET
+            - MISSING_ASSET
+            - INVALID_STAKING
+            - INVALID_CURSOR
+            - INVALID_EVENT_TYPE
+            - RANGE_TOO_WIDE
+            - INVALID_TRANSACTION_HASH
+            - TRANSACTION_NOT_FOUND
+            - RATE_LIMITED
+            - INDEXER_UNAVAILABLE
+            - INTERNAL_ERROR
+        message:
+          type: string
+          description: Человекочитаемое описание (не предназначено для парсинга).
+        details:
+          type: object
+          additionalProperties: true
+          description: |
+            Дополнительный контекст (например, `{ "parameter": "address" }`).
+            Структура зависит от кода ошибки.
 
     TronError:
       type: object
@@ -5045,35 +6073,42 @@ components:
       additionalProperties: false
       properties:
         error:
-          type: object
-          required: [code, message]
-          additionalProperties: false
-          properties:
-            code:
-              type: string
-              description: Машиночитаемый код ошибки.
-              enum:
-                - INVALID_ADDRESS
-                - INVALID_BLOCK
-                - INVALID_CURSOR
-                - INVALID_EVENT_TYPE
-                - RANGE_TOO_WIDE
-                - INVALID_TRANSACTION_HASH
-                - TRANSACTION_NOT_FOUND
-                - RATE_LIMITED
-                - INDEXER_UNAVAILABLE
-                - INTERNAL_ERROR
-            message:
-              type: string
-              description: Человекочитаемое описание (не предназначено для парсинга).
-            details:
-              type: object
-              additionalProperties: true
-              description: |
-                Дополнительный контекст (например, `{ "parameter": "address" }`).
-                Структура зависит от кода ошибки.
+          $ref: '#/components/schemas/TronErrorBody'
 
   responses:
+    EthUnauthorized:
+      description: API-ключ не передан или недействителен.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EthError'
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: 'missing or invalid API key'
+    EthInternalError:
+      description: Внутренняя ошибка сервера.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EthError'
+          example:
+            error:
+              code: INTERNAL_ERROR
+              message: 'internal error'
+    EthNetTypeBadRequest:
+      description: |
+        Неизвестный `netType`. С этим же кодом отвечают на неизвестный `netType`
+        и остальные роуты `/eth`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EthError'
+          example:
+            error:
+              code: INVALID_NET_TYPE
+              message: 'netType must be one of: mainnet, sepolia-testnet'
+              details: { parameter: netType }
     BadRequest:
       description: Неверные параметры запроса.
       content:
@@ -5105,6 +6140,67 @@ components:
                   code: INVALID_ASSET
                   message: 'unknown asset: DAI'
                   details: { parameter: asset }
+    EthAtBlockBadRequest:
+      description: |
+        Неверные параметры запроса балансов на блоке: адрес, активы, блок.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EthError'
+          examples:
+            invalid_address:
+              value:
+                error:
+                  code: INVALID_ADDRESS
+                  message: 'address must be a 0x-prefixed 20-byte hex string'
+                  details: { parameter: address }
+            missing_asset:
+              value:
+                error:
+                  code: MISSING_ASSET
+                  message: 'asset is required; provide at least one of: ETH, RUBS, STRUBS, USDC, USDT, WBTC'
+                  details: { parameter: asset }
+            invalid_asset:
+              value:
+                error:
+                  code: INVALID_ASSET
+                  message: 'unknown asset: DAI'
+                  details: { parameter: asset }
+            missing_block:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'either blockNumber or block_timestamp is required'
+            conflicting_block_params:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'blockNumber and block_timestamp are mutually exclusive'
+                  details: { parameters: [blockNumber, block_timestamp] }
+            invalid_block_number:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'blockNumber must be a non-negative integer'
+                  details: { parameter: blockNumber }
+            invalid_block_timestamp:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'block_timestamp must be an RFC 3339 date-time'
+                  details: { parameter: block_timestamp }
+            block_not_found:
+              value:
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'blockNumber 999999999 is above the indexer head 21000042'
+                  details: { parameter: blockNumber }
+            block_before_index_start:
+              value:
+                error:
+                  code: BLOCK_BEFORE_INDEX_START
+                  message: 'ETH is indexed starting from block 20000000'
+                  details: { asset: ETH, nativeStartBlock: 20000000 }
     TransactionsBadRequest:
       description: |
         Неверные параметры запроса к роутам событий и транзакций.
@@ -5112,11 +6208,24 @@ components:
         Ответ содержит дополнительно поля снимка индекса (`snapshot_height`,
         `finalized_height`) — так же, как в реализованном контракте индексера:
         клиент получает состояние индекса даже на ошибке.
+
+        Нечисловой или отрицательный `from_block`/`to_block` — `INVALID_BLOCK`.
+        `from_timestamp`/`to_timestamp` не в формате RFC 3339, а также указание
+        timestamp вместе с `from_block`/`to_block` — `INVALID_BLOCK`;
+        timestamp вне проиндексированного диапазона — `BLOCK_NOT_FOUND`.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/EthErrorResponse'
           examples:
+            invalid_address:
+              value:
+                snapshot_height: 21000042
+                finalized_height: 20999936
+                error:
+                  code: INVALID_ADDRESS
+                  message: 'address must be a 0x-prefixed 20-byte hex string'
+                  details: { parameter: address }
             invalid_cursor:
               value:
                 snapshot_height: 21000042
@@ -5147,9 +6256,33 @@ components:
                   code: INVALID_LIMIT
                   message: 'limit must be between 1 and 500'
                   details: { parameter: limit }
+            conflicting_block_bounds:
+              value:
+                snapshot_height: 21000042
+                finalized_height: 20999936
+                error:
+                  code: INVALID_BLOCK
+                  message: 'from_block and from_timestamp are mutually exclusive'
+                  details: { parameter: from_block }
+            invalid_timestamp:
+              value:
+                snapshot_height: 21000042
+                finalized_height: 20999936
+                error:
+                  code: INVALID_BLOCK
+                  message: 'from_timestamp must be an RFC 3339 date-time'
+                  details: { parameter: from_timestamp }
+            timestamp_out_of_range:
+              value:
+                snapshot_height: 21000042
+                finalized_height: 20999936
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'no block at or after timestamp 2026-11-30T00:00:00Z in index'
+                  details: { parameter: to_timestamp }
     TransactionBadRequest:
       description: |
-        Некорректный хеш транзакции (не 64 hex-символа). Корректный, но
+        Некорректный хеш транзакции (не `0x` + 64 hex-символа). Корректный, но
         неизвестный индексеру хеш — это `404` (`TransactionsNotFound`). Тот же
         конверт с полями снимка индекса, что и в остальных ответах индексера.
       content:
@@ -5163,7 +6296,7 @@ components:
                 finalized_height: 20999936
                 error:
                   code: INVALID_TRANSACTION_HASH
-                  message: 'hash must be a 64-character hex string'
+                  message: 'hash must be a 0x-prefixed 32-byte hex string'
                   details: { parameter: hash }
     TransactionsNotFound:
       description: |
@@ -5204,6 +6337,29 @@ components:
                   code: BLOCK_NOT_FOUND
                   message: 'blockNumber 999999999 is above the indexer head 872341'
                   details: { parameter: blockNumber }
+            conflicting_block_params:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'blockNumber and block_timestamp are mutually exclusive'
+                  details: { parameters: [blockNumber, block_timestamp] }
+            missing_block_param:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'either blockNumber or block_timestamp is required'
+            invalid_block_timestamp:
+              value:
+                error:
+                  code: INVALID_BLOCK_NUMBER
+                  message: 'block_timestamp must be an RFC 3339 date-time'
+                  details: { parameter: block_timestamp }
+            block_timestamp_out_of_range:
+              value:
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'no block at or after timestamp 2026-11-30T00:00:00Z in index'
+                  details: { parameter: block_timestamp }
     BtcAddressTransactionsBadRequest:
       description: Неверные параметры запроса транзакций адреса.
       content:
@@ -5228,6 +6384,35 @@ components:
                   code: INVALID_CURSOR
                   message: 'transaction not found among address transactions'
                   details: { parameter: cursor }
+            invalid_block_number:
+              value:
+                error:
+                  code: INVALID_BLOCK_NUMBER
+                  message: 'from_block must be a non-negative integer'
+                  details: { parameter: from_block }
+            invalid_timestamp:
+              value:
+                error:
+                  code: INVALID_BLOCK_NUMBER
+                  message: 'from_timestamp must be an RFC 3339 date-time'
+                  details: { parameter: from_timestamp }
+            conflicting_block_bounds:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'from_block and from_timestamp are mutually exclusive'
+                  details: { parameter: from_block }
+            range_inverted:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'from_block 872341 is greater than to_block 872300'
+            timestamp_out_of_range:
+              value:
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'no block at or after timestamp 2026-11-30T00:00:00Z in index'
+                  details: { parameter: to_timestamp }
     BtcTransactionBadRequest:
       description: Некорректный `txid`.
       content:
@@ -5358,6 +6543,67 @@ components:
                   code: INVALID_STAKING
                   message: 'unknown staking target: frozenForTronPower'
                   details: { parameter: staking }
+    TronAtBlockBadRequest:
+      description: |
+        Неверные параметры запроса балансов на блоке: адрес, активы, цель
+        заморозки, блок.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/TronError'
+          examples:
+            invalid_address:
+              value:
+                error:
+                  code: INVALID_ADDRESS
+                  message: 'address must be a base58check TRON address starting with T'
+            missing_asset:
+              value:
+                error:
+                  code: MISSING_ASSET
+                  message: 'asset is required; provide at least one of: TRX, USDT'
+                  details: { parameter: asset }
+            invalid_asset:
+              value:
+                error:
+                  code: INVALID_ASSET
+                  message: 'unknown asset: USDC'
+                  details: { parameter: asset }
+            invalid_staking:
+              value:
+                error:
+                  code: INVALID_STAKING
+                  message: 'unknown staking target: frozenForTronPower'
+                  details: { parameter: staking }
+            missing_block:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'either blockNumber or block_timestamp is required'
+            conflicting_block_params:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'blockNumber and block_timestamp are mutually exclusive'
+                  details: { parameters: [blockNumber, block_timestamp] }
+            invalid_block_number:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'blockNumber must be a non-negative integer'
+                  details: { parameter: blockNumber }
+            invalid_block_timestamp:
+              value:
+                error:
+                  code: INVALID_BLOCK
+                  message: 'block_timestamp must be an RFC 3339 date-time'
+                  details: { parameter: block_timestamp }
+            block_not_found:
+              value:
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'blockNumber 999999999 is above the indexer head 68901245'
+                  details: { parameter: blockNumber }
     TronAddressTransactionsBadRequest:
       description: |
         Неверные параметры запроса событий адреса. Ответ содержит дополнительно
@@ -5371,25 +6617,64 @@ components:
           examples:
             invalid_address:
               value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
                 error:
                   code: INVALID_ADDRESS
                   message: 'address must be a base58check TRON address starting with T'
             invalid_cursor:
               value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
                 error:
                   code: INVALID_CURSOR
                   message: 'cursor is malformed or expired'
             invalid_event_type:
               value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
                 error:
                   code: INVALID_EVENT_TYPE
                   message: 'unknown event_type: deposit'
                   details: { parameter: event_type }
             range_too_wide:
               value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
                 error:
                   code: INVALID_BLOCK
                   message: 'from_block 68901245 is greater than to_block 68900000'
+            conflicting_block_bounds:
+              value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
+                error:
+                  code: INVALID_BLOCK
+                  message: 'from_block and from_timestamp are mutually exclusive'
+                  details: { parameter: from_block }
+            invalid_timestamp:
+              value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
+                error:
+                  code: INVALID_BLOCK
+                  message: 'from_timestamp must be an RFC 3339 date-time'
+                  details: { parameter: from_timestamp }
+            timestamp_out_of_range:
+              value:
+                chain_id: 'tron-mainnet'
+                snapshot_height: 68901245
+                finalized_height: 68900800
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'no block at or after timestamp 2026-11-30T00:00:00Z in index'
+                  details: { parameter: to_timestamp }
     TronTransactionBadRequest:
       description: |
         Некорректный хеш транзакции. Тот же конверт с полями снимка индекса, что и
