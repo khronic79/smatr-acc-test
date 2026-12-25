@@ -410,8 +410,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/addresses/{address}/balances/at:
     get:
@@ -449,14 +447,16 @@ paths:
 
         Ровно один из двух параметров:
 
-        - `blockNumber` — высота блока (int64 ≥ 0). Выше головы индексера —
-          `400 BLOCK_NOT_FOUND`; нечисловое или отрицательное —
+        - `blockNumber` — высота блока (int64 ≥ 0). Выше головы индексера, ниже
+          первого проиндексированного блока или в ещё не загруженном участке
+          истории — `400 BLOCK_NOT_FOUND`; нечисловое или отрицательное —
           `400 INVALID_BLOCK`;
         - `block_timestamp` — время блока (UTC, RFC 3339), транслируется в
           ближайший блок сверху: блок с минимальным `timestamp >= block_timestamp`
           по временам блоков в индексе. Не по формату — `400 INVALID_BLOCK`;
-          раньше первого проиндексированного блока или позже головы индексера —
-          `400 BLOCK_NOT_FOUND`.
+          раньше первого проиндексированного блока, позже головы индексера или
+          в ещё не загруженном участке истории — `400 BLOCK_NOT_FOUND`. Блок
+          после такого участка вместо нужного не подставляется.
 
         `blockNumber` и `block_timestamp` взаимоисключающие: одновременно оба —
         `400 INVALID_BLOCK`; не передан ни один — `400 INVALID_BLOCK`.
@@ -559,8 +559,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/balances/at:
     post:
@@ -612,17 +610,21 @@ paths:
           неизвестный символ — `400 INVALID_ASSET`;
         - адрес не по формату EVM — `400 INVALID_ADDRESS`;
         - неизвестное поле в теле, некорректный JSON или неверный тип поля —
-          `400 INVALID_BODY`.
+          `400 INVALID_BODY`. Исключение — `blockNumber` и `block_timestamp`:
+          неверный тип или значение этих полей — `400 INVALID_BLOCK`.
 
         Ограничения блока:
 
         - не передан ни `blockNumber`, ни `block_timestamp`, либо переданы оба
           сразу — `400 INVALID_BLOCK`;
-        - `blockNumber` нечисловой или отрицательный — `400 INVALID_BLOCK`;
+        - `blockNumber` нечисловой (в том числе число в виде строки) или
+          отрицательный — `400 INVALID_BLOCK`;
         - `block_timestamp` не в формате RFC 3339 — `400 INVALID_BLOCK`;
-        - блок выше головы индексера (`indexerHead.number`), а для
-          `block_timestamp` — раньше первого проиндексированного блока или
-          позже головы индексера, — `400 BLOCK_NOT_FOUND`;
+        - `blockNumber` или `block_timestamp` выше головы индексера
+          (`indexerHead`), ниже первого проиндексированного блока или в ещё не
+          загруженном участке истории — `400 BLOCK_NOT_FOUND`. Для
+          `block_timestamp` блок после такого участка вместо нужного не
+          подставляется;
         - среди `assets` есть `ETH`, а блок ниже стартового блока индексации ETH
           (`nativeStartBlock`) — `400 BLOCK_BEFORE_INDEX_START`. Токены на таком
           блоке можно запросить без `ETH`.
@@ -650,6 +652,34 @@ paths:
         готовности — `200` с балансами и статусом `done`. Один и тот же
         идентификатор можно опрашивать повторно; результат не зависит от
         количества опросов.
+
+        Блок среза определяется один раз, при обработке `POST`, и фиксируется по
+        хешу: расчёт выполняется именно на этом блоке.
+
+        ### Повторный запрос
+
+        Повторный `POST` с теми же параметрами не запускает расчёт заново, а
+        возвращает `202` с прежним `requestId`, если предыдущий запрос:
+
+        - ещё выполняется;
+        - завершён, и на момент расчёта блок среза был финализирован. Срок
+          хранения результата при этом продлевается: он доступен не менее
+          24 часов после повторного `POST`.
+
+        Новый `requestId` создаётся, если предыдущий расчёт завершился ошибкой,
+        срок хранения его результата истёк или на момент расчёта блок среза ещё
+        не был финализирован.
+
+        Параметры считаются теми же, если совпадают сеть, API-ключ, хеш
+        найденного блока среза, список `addresses` и набор `assets`. Поэтому
+        `blockNumber` и `block_timestamp`, указывающие на один блок, равнозначны,
+        а та же высота после реорга — уже другой запрос. Регистр hex-символов и
+        дубликаты не учитываются. Порядок `addresses` важен, так как он задаёт
+        порядок `data`; порядок `assets` не важен.
+
+        Поэтому `POST` можно безопасно повторять, например после обрыва
+        соединения. `requestId` не уникален для каждого вызова: на несколько
+        одинаковых `POST` может прийти один и тот же идентификатор.
       parameters:
         - $ref: '#/components/parameters/EthNetType'
       requestBody:
@@ -677,8 +707,10 @@ paths:
       responses:
         '202':
           description: |
-            Запрос принят и поставлен в обработку. Балансы нужно забрать через
-            `GET /eth/{netType}/balances/at/requests/{requestId}`.
+            Запрос принят: создан новый расчёт или найден существующий с теми же
+            параметрами. Балансы нужно забрать через
+            `GET /eth/{netType}/balances/at/requests/{requestId}`. Если расчёт уже
+            завершён, первый же `GET` вернёт `200`.
           headers:
             Location:
               description: |
@@ -753,6 +785,14 @@ paths:
                     error:
                       code: BLOCK_NOT_FOUND
                       message: 'blockNumber 999999999 is above the indexer head 21000042'
+                      details:
+                        parameter: blockNumber
+                block_not_indexed:
+                  summary: Блок ниже начала индекса или в незагруженном участке
+                  value:
+                    error:
+                      code: BLOCK_NOT_FOUND
+                      message: 'block 15000000 is not indexed'
                       details:
                         parameter: blockNumber
                 block_before_index_start:
@@ -851,8 +891,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/balances/at/requests/{requestId}:
     get:
@@ -880,7 +918,8 @@ paths:
 
         Готовый результат не пересчитывается, даже если блок среза позже
         отменён реоргом. Результат хранится не менее 24 часов после завершения
-        расчёта, затем — `404 NOT_FOUND`.
+        расчёта или последнего повторного `POST`, вернувшего этот `requestId`,
+        затем — `404 NOT_FOUND`.
 
         Формат `requestId` — UUID (`8-4-4-4-12` hex); строка не по формату —
         `400 INVALID_REQUEST_ID`.
@@ -1036,8 +1075,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/indexer/state:
     get:
@@ -1108,8 +1145,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/tokens:
     get:
@@ -1175,8 +1210,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/addresses/{address}/transactions:
     get:
@@ -1234,12 +1267,19 @@ paths:
         - `from_block` и `from_timestamp` взаимоисключающие, как и `to_block` и
           `to_timestamp`: одновременно оба — `400 INVALID_BLOCK`;
         - timestamp не в формате RFC 3339 — `400 INVALID_BLOCK`;
-        - timestamp раньше первого проиндексированного блока или позже головы
-          индексера (`snapshot_height`) — `400 BLOCK_NOT_FOUND`;
+        - timestamp раньше первого проиндексированного блока, позже головы
+          индексера (`snapshot_height`) или в ещё не загруженном участке
+          истории — `400 BLOCK_NOT_FOUND`;
         - транслированная нижняя граница больше верхней — `400 RANGE_TOO_WIDE`.
 
         Одна граница может быть задана высотой, а другая — временем:
         например, `from_block=20900000&to_timestamp=2026-11-27T06:55:23Z`.
+
+        Время транслируется в высоту один раз, при запросе первой страницы.
+        Курсор фиксирует и переданные `from_timestamp`/`to_timestamp`, и
+        найденные по ним высоты: на следующих страницах границы не
+        пересчитываются и не сдвигаются. Курсор с другими значениями
+        `from_timestamp`/`to_timestamp` — `400 INVALID_CURSOR`.
       parameters:
         - $ref: '#/components/parameters/EthNetType'
         - $ref: '#/components/parameters/EthAddress'
@@ -1325,8 +1365,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /eth/{netType}/transactions/{hash}:
     get:
@@ -1359,6 +1397,13 @@ paths:
         Формально ресурс адресуется хешем транзакции, поэтому `data` — объект
         `Transaction`, а не массив; это единственное неизменённое относительно
         источника место.
+
+        В корне `data` дополнительно отдаётся сводка нативного перевода:
+        `addressFrom` и `addressTo` (`from_address`/`to_address` события
+        `native_transfer`), `nativeAmount` (сумма события `native_transfer`, wei
+        десятичной строкой) и `fee` (сумма события `native_fee`, wei строкой).
+        Если соответствующего события нет — поле равно `null` (у транзакции без
+        перевода ETH `addressFrom`, `addressTo` и `nativeAmount` будут `null`).
       parameters:
         - $ref: '#/components/parameters/EthNetType'
         - $ref: '#/components/parameters/TxHash'
@@ -1381,6 +1426,10 @@ paths:
                       tx_index: 12
                       events_count: 3
                       transfers_count: 1
+                      addressFrom: null
+                      addressTo: null
+                      nativeAmount: null
+                      fee: '130000000000000'
                       events:
                         - id: 981234
                           event_type: token_transfer
@@ -1434,6 +1483,10 @@ paths:
                       tx_index: 3
                       events_count: 2
                       transfers_count: 0
+                      addressFrom: '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B'
+                      addressTo: '0x28C6c06298d514Db089934071355E5743bf21d60'
+                      nativeAmount: '1000000000000000000'
+                      fee: '42000000000000'
                       events:
                         - id: 981240
                           event_type: native_transfer
@@ -1468,8 +1521,6 @@ paths:
           $ref: '#/components/responses/EthInternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /btc/{netType}/addresses/{address}/balance:
     get:
@@ -1615,8 +1666,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /btc/{netType}/addresses/{address}/balance/at:
     get:
@@ -1757,8 +1806,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /btc/{netType}/addresses/{address}/utxo:
     get:
@@ -1966,8 +2013,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /btc/{netType}/addresses/{address}/transactions:
     get:
@@ -2198,8 +2243,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /btc/{netType}/transactions/{hash}:
     get:
@@ -2315,8 +2358,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /btc/{netType}/indexer/state:
     get:
@@ -2368,8 +2409,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /tron/{netType}/addresses/{address}/balances:
     get:
@@ -2671,8 +2710,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /tron/{netType}/addresses/{address}/balances/at:
     get:
@@ -2840,8 +2877,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /tron/{netType}/tokens:
     get:
@@ -2891,8 +2926,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /tron/{netType}/addresses/{address}/transactions:
     get:
@@ -3115,8 +3148,6 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
   /tron/{netType}/transactions/{hash}:
     get:
@@ -3240,16 +3271,8 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
-      security:
-        - ApiKeyAuth: []
 
 components:
-  securitySchemes:
-    ApiKeyAuth:
-      type: apiKey
-      in: header
-      name: X-API-Key
-
   parameters:
     AtBlockNumber:
       name: blockNumber
@@ -4176,7 +4199,8 @@ components:
             Высота блока, на которой нужно получить балансы. Взаимоисключающее с
             `block_timestamp`: нужен ровно один из двух. Нечисловое или
             отрицательное значение — `400 INVALID_BLOCK`; выше головы индексера
-            (`indexerHead.number`) — `400 BLOCK_NOT_FOUND`.
+            (`indexerHead.number`), ниже первого проиндексированного блока или в
+            ещё не загруженном участке истории — `400 BLOCK_NOT_FOUND`.
           example: 21000000
         block_timestamp:
           type: string
@@ -4187,8 +4211,8 @@ components:
             `timestamp >= block_timestamp` по временам блоков в индексе, — и
             считает срез на полученной высоте. Взаимоисключающее с `blockNumber`:
             нужен ровно один из двух. Не по формату — `400 INVALID_BLOCK`;
-            раньше первого проиндексированного блока или позже головы индексера —
-            `400 BLOCK_NOT_FOUND`.
+            раньше первого проиндексированного блока, позже головы индексера или
+            в ещё не загруженном участке истории — `400 BLOCK_NOT_FOUND`.
           example: '2026-11-27T06:55:23Z'
         addresses:
           type: array
@@ -4779,8 +4803,15 @@ components:
 
     EthTransaction:
       type: object
-      required: [hash, block_number, tx_index, events_count, transfers_count, events]
+      required: [hash, block_number, tx_index, events_count, transfers_count, addressFrom, addressTo, nativeAmount, fee, events]
       additionalProperties: false
+      description: |
+        Транзакция и её события. Помимо списка `events` в корне объекта есть
+        сводка нативного перевода: `addressFrom`, `addressTo`, `nativeAmount`
+        (из события `native_transfer`) и `fee` (из события `native_fee`).
+
+        Поля camelCase (`addressFrom`, `addressTo`, `nativeAmount`, `fee`) —
+        добавлены для удобства клиента; остальные поля `snake_case`.
       properties:
         hash:
           type: string
@@ -4813,6 +4844,44 @@ components:
             Количество событий типа `token_transfer` среди `events`. Служебное
             поле источника; клиенту не требуется для отображения.
           example: 1
+        addressFrom:
+          type: string
+          nullable: true
+          pattern: '^0x[a-fA-F0-9]{40}$'
+          description: |
+            Адрес отправителя нативного перевода — `from_address` события
+            `native_transfer` транзакции. `null`, если у транзакции нет такого
+            события или у него отсутствует `from_address` (транзакция без
+            перевода ETH, только события ERC-20 или только комиссия).
+          example: '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B'
+        addressTo:
+          type: string
+          nullable: true
+          pattern: '^0x[a-fA-F0-9]{40}$'
+          description: |
+            Адрес получателя нативного перевода — `to_address` события
+            `native_transfer` транзакции. `null`, если такого события или поля
+            нет.
+          example: '0x28C6c06298d514Db089934071355E5743bf21d60'
+        nativeAmount:
+          type: string
+          nullable: true
+          pattern: '^[0-9]+$'
+          description: |
+            Сумма нативного перевода (событие `native_transfer`) в wei
+            десятичной строкой. `null`, если у транзакции нет события
+            `native_transfer` (например, перевод нулевой суммы или нет перевода
+            ETH).
+          example: '1000000000000000000'
+        fee:
+          type: string
+          nullable: true
+          pattern: '^[0-9]+$'
+          description: |
+            Комиссия транзакции (событие `native_fee`) в wei десятичной строкой.
+            `null`, если события `native_fee` нет (например, системная
+            транзакция без комиссии).
+          example: '42000000000000'
         events:
           type: array
           description: |
@@ -6194,6 +6263,12 @@ components:
                 error:
                   code: BLOCK_NOT_FOUND
                   message: 'blockNumber 999999999 is above the indexer head 21000042'
+                  details: { parameter: blockNumber }
+            block_not_indexed:
+              value:
+                error:
+                  code: BLOCK_NOT_FOUND
+                  message: 'block 15000000 is not indexed'
                   details: { parameter: blockNumber }
             block_before_index_start:
               value:
